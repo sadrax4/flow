@@ -1,5 +1,6 @@
-// Runs on chatgpt.com: sends each screenshot from Teleprompter to ChatGPT, on its own, without any text. The answer to
-// it, or to a question the user types, goes to Phrasly if a humanizer tab is open there, and then to the bar.
+// Runs on chatgpt.com: sends each screenshot from Teleprompter to ChatGPT, on its own or with the app's note under it.
+// The answer to it, or to a question the user types, goes to Phrasly if a humanizer tab is open there, and then to the
+// bar. A "direct" screenshot's answer skips Phrasly's tab.
 // Selectors cover ChatGPT's current composer (data-mobile-composer-*) and the older one (#prompt-textarea).
 // Every step goes to Teleprompter's log (%APPDATA%\Teleprompter\chatgpt-log.txt), without any chat text.
 // Wrapped in a function so a second copy in the same tab doesn't clash with the first one's names.
@@ -330,7 +331,7 @@
     return text => log(`question #${id} +${((Date.now() - start) / 1000).toFixed(1)}s: ${text}`);
   }
 
-  // Asks ChatGPT about a screenshot: the picture alone, no text with it.
+  // Asks ChatGPT about a screenshot: the picture, and shot.note under it if there is one.
   async function handle(shot, step) {
     step(`reached the ChatGPT tab ${where()}`);
     const box = await waitFor(editor, 15000, 'chat box not found');
@@ -360,6 +361,10 @@
         await settle(attachmentState, 1500, 30000);
       }
       step(`upload finished (${attachmentState(true)})`);
+      if (shot.note) {
+        typeAtEnd(shot.note);
+        step(`note typed under it, the box now holds ${boxLength(editor())} characters`);
+      }
       if (generating()) {
         step('ChatGPT is still answering the previous question; waiting for it to finish');
         await waitFor(() => !generating(), 5 * 60 * 1000, 'ChatGPT kept answering the previous question');
@@ -368,6 +373,7 @@
       const ctx = {
         at: Date.now(),
         chat: chatId(),
+        direct: !!shot.direct,
         known: keysOf(answers),
         lastBefore: answers.length ? answerText(answers.at(-1)) : '',
         questionsBefore: keysOf(userMessages()),
@@ -376,6 +382,9 @@
       notePending(shot.id, ctx);
       await submit(step, ctx.questionsBefore);
       return ctx;
+    } catch (e) {
+      if (shot.note && editor()?.textContent.trim() === shot.note) clearBox(); // not sent: don't leave it behind
+      throw e;
     } finally {
       if (draft.trim() && editor() && !boxLength(editor())) typeAtEnd(draft.trim());
     }
@@ -422,7 +431,8 @@
   async function streamAnswer(id, step, ctx = { known: new Set() }) {
     let text = '', sent = '', changedAt = Date.now(), sentAt = 0, sawBusy = false, described = false;
     const startedAt = Date.now();
-    const humanizer = await humanizerOpen();
+    const humanizer = !ctx.direct && await humanizerOpen();
+    if (ctx.direct) step('the bar waits for the whole answer');
     if (humanizer) step('a Phrasly humanizer tab is open: the bar waits for its version');
     const deadline = Date.now() + 5 * 60 * 1000;
     try {
@@ -440,7 +450,7 @@
           changedAt = Date.now();
         }
         if (text && text !== sent && Date.now() - sentAt > 250) {
-          if (!humanizer) {
+          if (!humanizer && !ctx.direct) {
             report({ id, text, done: false });
           } else if (!sent) {
             report({ id, stage: 'answering' }); // the bar only says ChatGPT is answering
@@ -504,7 +514,7 @@
     const alive = () => token === following;
     const step = stepper(pending.id);
     step(`page changed after sending; following the answer on ${where()}`);
-    const ctx = { known: new Set(pending.known ?? []), questionsBefore: pending.questions ? new Set(pending.questions) : undefined, alive };
+    const ctx = { known: new Set(pending.known ?? []), questionsBefore: pending.questions ? new Set(pending.questions) : undefined, alive, direct: pending.direct };
     try {
       await waitFor(() => generating(), 15000, '', alive).catch(e => {
         if (e.message === STOPPED) throw e;
@@ -674,7 +684,7 @@
 
   const notePending = (id, ctx) => {
     const ids = set => [...set].filter(k => typeof k === 'string');
-    sessionStorage.setItem(PENDING, JSON.stringify({ id, at: Date.now(), known: ids(ctx.known), questions: ids(ctx.questionsBefore) }));
+    sessionStorage.setItem(PENDING, JSON.stringify({ id, at: Date.now(), known: ids(ctx.known), questions: ids(ctx.questionsBefore), direct: ctx.direct }));
   };
 
   function watchUser() {

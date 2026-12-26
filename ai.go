@@ -42,6 +42,8 @@ var extensionFiles embed.FS
 const (
 	aiPort = 38457
 
+	aiShotNote = "humanized with phrasly" // sent under each screenshot by TeleprompterShot.exe
+
 	wmClipboardUpdate              = 0x031D
 	cfDIB                          = 8
 	processQueryLimitedInformation = 0x1000
@@ -101,9 +103,11 @@ var (
 )
 
 type aiShot struct {
-	ID  int64     `json:"id"`
-	PNG string    `json:"png"`
-	at  time.Time // when it was taken; stale ones are dropped
+	ID     int64     `json:"id"`
+	PNG    string    `json:"png"`
+	Note   string    `json:"note,omitempty"`   // text to send under it
+	Direct bool      `json:"direct,omitempty"` // the answer goes to the bar without Phrasly's tab, once it is complete
+	at     time.Time // when it was taken; stale ones are dropped
 }
 
 type aiReply struct {
@@ -128,7 +132,11 @@ func aiStart() {
 	if b, err := extensionFiles.ReadFile("extension/manifest.json"); err == nil && json.Unmarshal(b, &manifest) == nil {
 		aiExtWant = manifest.Version
 	}
-	aiLog("TeleprompterAI started; it needs extension %s, loaded from %s (Chrome) or %s (Firefox)", aiExtWant,
+	name := "TeleprompterAI"
+	if aiShotOnly {
+		name = "TeleprompterShot (screenshots only)"
+	}
+	aiLog("%s started; it needs extension %s, loaded from %s (Chrome) or %s (Firefox)", name, aiExtWant,
 		aiShortPath(aiExtensionDir(aiChromeDir)), aiShortPath(aiExtensionDir(aiFirefoxDir)))
 	if err := aiWriteExtension(); err != nil {
 		aiLog("could not write the extension folder: %v", err)
@@ -419,6 +427,10 @@ func aiBeginHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if aiShotOnly {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	aiBeginMu.Lock()
@@ -784,7 +796,11 @@ func aiOnClipboard() {
 		} else {
 			aiLog("question #%d: the PNG could not be read back: %v", id, err)
 		}
-		aiOffer(aiShot{ID: id, PNG: base64.StdEncoding.EncodeToString(img), at: taken})
+		shot := aiShot{ID: id, PNG: base64.StdEncoding.EncodeToString(img), at: taken}
+		if aiShotOnly {
+			shot.Note, shot.Direct = aiShotNote, true
+		}
+		aiOffer(shot)
 	}()
 }
 
