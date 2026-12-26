@@ -1,5 +1,6 @@
 // Runs on chatgpt.com: takes each screenshot from Teleprompter, sends it with the prompt,
-// and streams the answer text back to the bar as it is written.
+// and streams the answer text back to the bar as it is written. With a Phrasly humanizer tab open, the answer to a
+// question the user types into ChatGPT goes the same way: to Phrasly, then to the bar.
 // Selectors cover ChatGPT's current composer (data-mobile-composer-*) and the older one (#prompt-textarea).
 // Every step goes to Teleprompter's log (%APPDATA%\Teleprompter\chatgpt-log.txt), without any chat text.
 // Wrapped in a function so a second copy in the same tab doesn't clash with the first one's names.
@@ -14,7 +15,7 @@
   // go straight to the bar.
   const PHRASLY_MIN_WORDS = 30;
   const PHRASLY_MIN_CHARS = 50;
-  const STOPPED = 'stopped: a new snip came';
+  const STOPPED = 'stopped: a newer question came';
   // The pending note belongs to one snip; an older one's clean-up must not remove a newer snip's note.
   function clearPending(id) {
     try {
@@ -233,7 +234,7 @@
     return text && text !== ctx.lastBefore ? last : null;
   }
 
-  // `alive` lets a caller be called off (a page-change follow-up stops when a new snip comes).
+  // `alive` lets a caller be called off (following an answer stops when a newer question comes).
   async function waitFor(check, ms, failure, alive) {
     const end = Date.now() + ms;
     for (;;) {
@@ -246,11 +247,19 @@
     }
   }
 
-  function pasteFile(file) {
+  async function pasteImage(png, name, step) {
+    const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
     const dt = new DataTransfer();
-    dt.items.add(file);
+    dt.items.add(new File([bytes], name, { type: 'image/png' }));
+    const paste = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
     editor().focus();
-    editor().dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    if (paste.clipboardData?.files.length) {
+      editor().dispatchEvent(paste);
+      return;
+    }
+    // Firefox hands the page an empty clipboard here, so there the paste is made inside the page itself.
+    const how = await chrome.runtime.sendMessage({ type: 'paste-image', png, name }).catch(e => String(e));
+    if (how !== 'done') step(`pasting inside the page: ${how}`);
   }
 
   // An emptied rich-text box still holds a line break, so whitespace doesn't count.
@@ -326,8 +335,6 @@
     const box = await waitFor(editor, 15000, 'chat box not found');
     step(`chat box ${describe(box)} in ${describe(composer())}`);
     const ctx = {}; // what was on the page just before sending, filled in below
-    const bytes = Uint8Array.from(atob(shot.png), c => c.charCodeAt(0));
-    const file = new File([bytes], `screenshot-${shot.id}.png`, { type: 'image/png' });
 
     const leftover = boxLength(editor());
     if (leftover) {
@@ -337,7 +344,7 @@
     // Paste like a user would, once: ChatGPT takes pasted images, and attaching another way as well added it twice.
     const before = attachmentState();
     step(`composer before pasting: ${attachmentState(true)}`);
-    pasteFile(file);
+    await pasteImage(shot.png, `screenshot-${shot.id}.png`, step);
     try {
       await waitFor(() => attachmentState() !== before, 10000, '');
       step(`image pasted (${attachmentState(true)})`);
@@ -482,9 +489,10 @@
   }
 
   // After a page change mid-answer: give the answer a moment to start streaming, then follow it.
-  // Runs beside the wait for new snips, never in its way: a new snip calls it off. A note is followed only once
-  // and only within 2 minutes of sending, so a page that keeps reloading can't hold the tab up.
-  let following = 0;
+  // Runs beside the wait for new snips, never in its way: a new snip or typed question calls it off. A note is
+  // followed only once and only within 2 minutes of sending, so a page that keeps reloading can't hold the tab up.
+  let following = 0; // goes up with each new question; whoever holds an older number stops
+  let followed = 0; // the number whose answer is being followed right now, or 0
   async function resumePending() {
     let pending;
     try {
@@ -496,7 +504,7 @@
       return;
     }
     sessionStorage.setItem(PENDING, JSON.stringify({ ...pending, tries: (pending.tries ?? 0) + 1 }));
-    const token = ++following;
+    const token = followed = ++following;
     const alive = () => token === following;
     const step = stepper(pending.id);
     step(`page changed after sending; following the answer on ${where()}`);
@@ -509,11 +517,134 @@
       await streamAnswer(pending.id, step, ctx);
     } catch (e) {
       if (e.message === STOPPED) {
-        step('stopped following it: a new snip came');
+        step('stopped following it: a newer question came');
         clearPending(pending.id);
       } else {
         fail(pending.id, e);
       }
+    } finally {
+      if (followed === token) followed = 0;
+    }
+  }
+
+  // --- Questions the user types into ChatGPT.
+  // A click or Enter by the user (never this script's own) notes what is on the page and then watches it for a
+  // while: a new question, or a new answer being written ("Try again"), makes it one to follow. Opening an old chat
+  // also brings new messages onto the page, but nothing is being answered there, so it is left alone.
+  const TYPED = 'teleprompter-typed'; // when the user last pressed something, in case sending loads a new page
+  const WATCH_MS = 15000;
+  let watch = null;
+  let handling = false; // a snip is being asked in this tab
+
+  // The open chat's id; null on a new chat, also while ChatGPT gives it a temporary "WEB:..." one.
+  function chatId() {
+    const id = decodeURIComponent(location.pathname.match(/\/c\/([^/]+)/)?.[1] ?? '');
+    return id && !/^web:/i.test(id) ? id : null;
+  }
+
+  function startWatch(w) {
+    const running = !!watch;
+    watch = { at: Date.now(), until: Date.now() + WATCH_MS, chat: chatId(), ...w };
+    if (!running) watchPage();
+  }
+
+  function onUserAction(e) {
+    if (!current()) {
+      for (const type of ['keydown', 'click']) window.removeEventListener(type, onUserAction, true);
+      return;
+    }
+    if (!e.isTrusted || handling || !(e.target instanceof Element)) return;
+    let sends; // this action itself sends what is in the box
+    if (e.type === 'keydown') {
+      if (e.key !== 'Enter' || e.isComposing) return;
+      sends = !e.shiftKey && !!editor()?.contains(e.target) && boxLength(editor()) > 0;
+    } else {
+      sends = !!anySendButton()?.contains(e.target);
+    }
+    sessionStorage.setItem(TYPED, String(Date.now()));
+    // A second press right after the first must not take the question just sent for an old one.
+    if (watch && (watch.sends || Date.now() - watch.at < 3000)) {
+      watch.sends ||= sends;
+      watch.until = Date.now() + WATCH_MS;
+      return;
+    }
+    const answers = assistantMessages();
+    startWatch({
+      sends,
+      known: keysOf(answers),
+      lastBefore: answers.length ? answerText(answers.at(-1)) : '',
+      questionsBefore: keysOf(userMessages()),
+    });
+  }
+
+  async function watchPage() {
+    while (watch && Date.now() < watch.until) {
+      await sleep(250);
+      if (!current()) return;
+      if (handling || !watch) break;
+      const asked = fresh(userMessages(), watch.questionsBefore).length;
+      const answering = generating() && (asked || (!followed && fresh(assistantMessages(), watch.known).length));
+      // Also without a recognisable stop button, once exactly one question joins the chat it was sent in.
+      const sent = watch.sends && asked === 1 && (!watch.chat || watch.chat === chatId());
+      if (answering || sent) {
+        const ctx = watch;
+        watch = null;
+        sessionStorage.removeItem(TYPED);
+        followTyped(ctx);
+        return;
+      }
+    }
+    watch = null;
+  }
+
+  async function followTyped(ctx) {
+    const token = followed = ++following; // an earlier answer still being followed stops here
+    let id = 0;
+    let left = false;
+    let chat = chatId();
+    // Another chat on the page has its own last answer; a new chat only gets its address after sending.
+    ctx.alive = () => {
+      const now = chatId();
+      if (chat && now !== chat) left = true;
+      chat ??= now;
+      return token === following && !left;
+    };
+    ctx.sentAt = ctx.at;
+    try {
+      if (!await humanizerOpen()) {
+        log('a question typed in ChatGPT was left alone: no Phrasly humanizer tab is open');
+        return;
+      }
+      // The app gives it a number, like a snip's; none if the app isn't running or its password isn't entered.
+      id = (await chrome.runtime.sendMessage({ type: 'begin' }))?.id;
+      if (!id) return;
+      const step = stepper(id);
+      step(`typed in ChatGPT ${where()}`);
+      const ids = set => [...set].filter(k => typeof k === 'string');
+      sessionStorage.setItem(PENDING, JSON.stringify({ id, at: Date.now(), known: ids(ctx.known), questions: ids(ctx.questionsBefore) }));
+      await waitFor(() => ourAnswer(ctx), 4 * 60 * 1000, 'no answer', ctx.alive);
+      step(`answer started in ${describe(ourAnswer(ctx))}`);
+      await streamAnswer(id, step, ctx);
+    } catch (e) {
+      if (!id) return; // the extension was reloaded
+      if (e.message === STOPPED) {
+        log(`snip #${id}: stopped following it: ${left ? 'another chat was opened' : 'a newer question came'}`);
+        clearPending(id);
+      } else {
+        fail(id, e);
+      }
+    } finally {
+      if (followed === token) followed = 0;
+    }
+  }
+
+  function watchUser() {
+    for (const type of ['keydown', 'click']) window.addEventListener(type, onUserAction, true);
+    // Sending loaded this page before the question could be followed: whatever is being answered here is its answer.
+    const at = Number(sessionStorage.getItem(TYPED));
+    sessionStorage.removeItem(TYPED);
+    if (Date.now() - at < WATCH_MS && !sessionStorage.getItem(PENDING)) {
+      startWatch({ sends: false, known: new Set(), lastBefore: '', questionsBefore: new Set() });
     }
   }
 
@@ -537,7 +668,8 @@
 
   async function main() {
     log(`ready on ${where()}`);
-    resumePending(); // beside the wait for new snips
+    watchUser(); // these two run beside the wait for new snips
+    resumePending();
     for (;;) {
       if (!current()) return;
       const asked = Date.now();
@@ -548,12 +680,15 @@
         if (msg.error || Date.now() - asked < 1000) await sleep(3000);
         continue;
       }
-      following++; // a page-change follow-up of an earlier snip stops here
+      following++; // an earlier answer still being followed stops here
+      handling = true;
       const step = stepper(msg.shot.id);
       try {
         await handle(msg.shot, step);
       } catch (e) {
         fail(msg.shot.id, e);
+      } finally {
+        handling = false;
       }
     }
   }

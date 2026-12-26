@@ -155,9 +155,22 @@ function reactSetInput(text) {
   onChange({ target: box, currentTarget: box, type: 'change', nativeEvent: new Event('input'), preventDefault() {}, stopPropagation() {}, persist() {} });
   return 'done';
 }
-async function setInPage(tabId, text) {
+// Also runs inside the page: pastes a screenshot into the focused chat box. Used in Firefox, where a paste event from
+// the extension reaches the page with an empty clipboard.
+function pasteInFocused(png, name) {
+  let box = document.activeElement;
+  while (box?.shadowRoot?.activeElement) box = box.shadowRoot.activeElement;
+  if (!box || box === document.body) return 'the chat box has no focus';
+  const dt = new DataTransfer();
+  dt.items.add(new File([Uint8Array.from(atob(png), c => c.charCodeAt(0))], name, { type: 'image/png' }));
+  const paste = new ClipboardEvent('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(paste, 'clipboardData', { value: dt });
+  box.dispatchEvent(paste);
+  return 'done';
+}
+async function runInPage(tabId, func, args) {
   try {
-    const [res] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: reactSetInput, args: [text] });
+    const [res] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func, args });
     return res?.result ?? 'no result';
   } catch (e) {
     return `could not run in the page: ${e.message || e}`;
@@ -216,11 +229,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     case 'humanize':
       humanize(msg.id, msg.text);
       return false;
+    case 'begin': // a question typed in ChatGPT: the app numbers it like a snip
+      callApp('/begin', { method: 'POST' }).then(reply, () => reply(null));
+      return true;
     case 'humanizer':
       humanizerTab().then(tab => reply({ open: !!tab }));
       return true;
+    case 'paste-image':
+      runInPage(_sender.tab.id, pasteInFocused, [msg.png, msg.name]).then(reply);
+      return true;
     case 'phrasly-set':
-      setInPage(_sender.tab.id, msg.text).then(reply);
+      runInPage(_sender.tab.id, reactSetInput, [msg.text]).then(reply);
       return true;
   }
   return false;

@@ -1,0 +1,36 @@
+{
+  "manifest_version": 2,
+  "name": "Teleprompter for ChatGPT",
+  "version": "1.5.0",
+  "description": "Shows ChatGPT's answers to Win+Shift+S screenshots and typed questions in Teleprompter, humanized by Phrasly.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "teleprompter@sadrax4.github.io",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "scripting",
+    "http://127.0.0.1/*",
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://phrasly.ai/*",
+    "https://www.phrasly.ai/*"
+  ],
+  "background": {
+    "scripts": ["firefox.js", "background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
+      "js": ["firefox.js", "content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://phrasly.ai/*", "https://www.phrasly.ai/*"],
+      "js": ["firefox.js", "phrasly.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

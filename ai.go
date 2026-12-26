@@ -44,6 +44,7 @@ const (
 	wmClipboardUpdate = 0x031D
 	wmAIAnswer        = 0x8001 // WM_APP+1
 	wmAIError         = 0x8002
+	wmAIBegin         = 0x8003
 	fallbackTimer     = 40 // shows ChatGPT's answer if Phrasly's version doesn't come in time
 	cfDIB             = 8
 
@@ -53,6 +54,7 @@ const (
 )
 
 var (
+	pSendMessageW               = user32.NewProc("SendMessageW")
 	pAddClipboardFormatListener = user32.NewProc("AddClipboardFormatListener")
 	pRegisterClipboardFormatW   = user32.NewProc("RegisterClipboardFormatW")
 	pIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
@@ -69,10 +71,13 @@ var (
 	aiExtWant  string       // extension version embedded in this exe
 	aiExtSeen  atomic.Value // version the connected extension reports ("" before 1.1.0, "-" until it first asks); differs until Chrome reloads it
 	aiNextID   atomic.Int64
-	aiCurrent  atomic.Int64 // id of the newest screenshot; older answers are ignored
+	aiCurrent  atomic.Int64 // id of the newest screenshot or typed question; older answers are ignored
 
 	aiShots   = make(chan aiShot, 1) // only the newest screenshot waits for the extension
 	aiShotsMu sync.Mutex
+
+	aiBeginMu sync.Mutex // one wmAIBegin at a time
+	aiBegun   int64      // the id the UI thread gave it; 0 while the bar is locked
 
 	aiMu     sync.Mutex // guards aiAnswer and aiErr, written by HTTP handlers
 	aiAnswer aiReply
@@ -122,7 +127,8 @@ func aiStart() {
 		aiExtWant = manifest.Version
 	}
 	cfPNG = call(pRegisterClipboardFormatW, uintptr(unsafe.Pointer(str("PNG"))))
-	aiLog("TeleprompterAI started; it needs Chrome extension %s, loaded from %s", aiExtWant, aiShortPath(aiExtensionDir()))
+	aiLog("TeleprompterAI started; it needs extension %s, loaded from %s (Chrome) or %s (Firefox)", aiExtWant,
+		aiShortPath(aiExtensionDir(aiChromeDir)), aiShortPath(aiExtensionDir(aiFirefoxDir)))
 	if err := aiWriteExtension(); err != nil {
 		aiLog("could not write the extension folder: %v", err)
 		showToast("Could not write the ChatGPT extension", colorError, 4*time.Second)
@@ -181,6 +187,8 @@ func aiMessage(msg uint32, wp, lp uintptr) bool {
 	switch msg {
 	case wmClipboardUpdate:
 		aiOnClipboard()
+	case wmAIBegin:
+		aiBegun = aiBeginTyped()
 	case wmAIAnswer:
 		aiMu.Lock()
 		a := aiAnswer
@@ -219,23 +227,22 @@ func aiLoadToken() string {
 	return t
 }
 
-func aiExtensionDir() string {
+// The extension's folder for Chrome, or its twin for Firefox, which needs its own manifest.
+func aiExtensionDir(browser string) string {
 	p := dataPath("ai-token")
 	if p == "" {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(p), "chatgpt-extension")
+	return filepath.Join(filepath.Dir(p), browser)
 }
 
+const (
+	aiChromeDir  = "chatgpt-extension"
+	aiFirefoxDir = "firefox-extension"
+)
+
 func aiWriteExtension() error {
-	dir := aiExtensionDir()
-	if dir == "" {
-		return errors.New("no settings folder")
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	files := map[string][]byte{}
+	chrome, firefox := map[string][]byte{}, map[string][]byte{}
 	entries, err := fs.ReadDir(extensionFiles, "extension")
 	if err != nil {
 		return err
@@ -245,9 +252,29 @@ func aiWriteExtension() error {
 		if err != nil {
 			return err
 		}
-		files[e.Name()] = b
+		switch e.Name() {
+		case "manifest.json":
+			chrome["manifest.json"] = b
+		case "manifest.firefox.json":
+			firefox["manifest.json"] = b
+		case "firefox.js":
+			firefox["firefox.js"] = b
+		default:
+			chrome[e.Name()], firefox[e.Name()] = b, b
+		}
 	}
-	files["config.json"], _ = json.Marshal(map[string]any{"port": aiPort, "token": aiToken})
+	cfg, _ := json.Marshal(map[string]any{"port": aiPort, "token": aiToken})
+	chrome["config.json"], firefox["config.json"] = cfg, cfg
+	return errors.Join(aiWriteFiles(aiExtensionDir(aiChromeDir), chrome), aiWriteFiles(aiExtensionDir(aiFirefoxDir), firefox))
+}
+
+func aiWriteFiles(dir string, files map[string][]byte) error {
+	if dir == "" {
+		return errors.New("no settings folder")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
 	for name, b := range files {
 		p := filepath.Join(dir, name)
 		if old, err := os.ReadFile(p); err == nil && bytes.Equal(old, b) {
@@ -270,20 +297,21 @@ func aiPostError(msg string) {
 func aiServe() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/wait", aiWaitHandler)
+	mux.HandleFunc("/begin", aiBeginHandler)
 	mux.HandleFunc("/answer", aiAnswerHandler)
 	mux.HandleFunc("/log", aiLogHandler)
 	mux.HandleFunc("/ping", aiPingHandler)
 	addr := "127.0.0.1:" + strconv.Itoa(aiPort)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		aiLog("cannot listen on %s, so Chrome cannot connect: %v", addr, err)
+		aiLog("cannot listen on %s, so the browser cannot connect: %v", addr, err)
 		aiPostError("ChatGPT link failed: port " + strconv.Itoa(aiPort) + " is busy")
 		return
 	}
-	aiLog("waiting for the Chrome extension on %s", addr)
+	aiLog("waiting for the browser extension on %s", addr)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	if err := srv.Serve(ln); err != nil {
-		aiLog("connection to Chrome stopped: %v", err)
+		aiLog("connection to the browser stopped: %v", err)
 		aiPostError("ChatGPT link stopped")
 	}
 }
@@ -299,7 +327,7 @@ func aiAuthorized(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if prev := aiLastSeen.Swap(time.Now().UnixNano()); time.Since(time.Unix(0, prev)) > 45*time.Second {
-		aiLog("Chrome extension connected")
+		aiLog("browser extension connected")
 	}
 	return true
 }
@@ -326,13 +354,13 @@ func aiWaitHandler(w http.ResponseWriter, r *http.Request) {
 	// The polling tab's extension is the one that will handle the next snip.
 	ver := r.Header.Get("X-TP-Ext")
 	if aiExtSeen.Swap(ver) != ver {
-		aiLog("Chrome is running extension %s; this app needs %s", aiExtLabel(ver), aiExtWant)
+		aiLog("the browser is running extension %s; this app needs %s", aiExtLabel(ver), aiExtWant)
 	}
 	// From 1.3.0 the extension reloads itself on a 409, picking up the copy aiStart wrote. Asked once per version,
 	// so an extension loaded from some other folder can't loop; versions before 1.3.0 just retry.
 	if ver != aiExtWant && ver != "" {
 		if _, asked := aiReloadAsked.LoadOrStore(ver, true); !asked {
-			aiLog("asking Chrome to load extension %s from disk in place of %s", aiExtWant, ver)
+			aiLog("asking the browser to load extension %s from disk in place of %s", aiExtWant, ver)
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
@@ -352,10 +380,10 @@ func aiWaitHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			if err := json.NewEncoder(w).Encode(s); err != nil {
-				aiLog("snip #%d: handing it to Chrome failed (%v), keeping it for the next try", s.ID, err)
+				aiLog("snip #%d: handing it to the browser failed (%v), keeping it for the next try", s.ID, err)
 				aiOffer(s)
 			} else {
-				aiLog("snip #%d handed to Chrome", s.ID)
+				aiLog("snip #%d handed to the browser", s.ID)
 			}
 			return
 		case <-timeout.C:
@@ -365,6 +393,45 @@ func aiWaitHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// The user typed a question into ChatGPT: it gets the next id and its answer comes through /answer like a snip's.
+// Replies 204 while the bar is locked, and the extension then leaves the question alone.
+func aiBeginHandler(w http.ResponseWriter, r *http.Request) {
+	if !aiAuthorized(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	aiBeginMu.Lock()
+	call(pSendMessageW, hMain, wmAIBegin, 0, 0)
+	id := aiBegun
+	aiBeginMu.Unlock()
+	if id == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]int64{"id": id})
+}
+
+// UI thread only.
+func aiBeginTyped() int64 {
+	if locked {
+		aiLog("a question typed in ChatGPT was left alone: the password has not been entered yet")
+		showToast("Enter the password first", colorWarn, 2*time.Second)
+		render()
+		return 0
+	}
+	id := aiNextID.Add(1)
+	aiCurrent.Store(id)
+	aiLog("snip #%d: a question typed in ChatGPT, not a screenshot", id)
+	autoActive = false // as for a snip: the previous answer stops moving
+	showToast("Asking ChatGPT...", colorAccent, 3*time.Second)
+	render()
+	return id
 }
 
 func aiAnswerHandler(w http.ResponseWriter, r *http.Request) {
@@ -387,7 +454,7 @@ func aiAnswerHandler(w http.ResponseWriter, r *http.Request) {
 			aiLog("Phrasly page at that moment:\n%s", a.Debug)
 		}
 	case a.Error != "":
-		aiLog("snip #%d failed in Chrome: %s", a.ID, a.Error)
+		aiLog("snip #%d failed in the browser: %s", a.ID, a.Error)
 		if a.Debug != "" {
 			aiLog("ChatGPT page at that moment:\n%s", a.Debug)
 		}
@@ -442,7 +509,7 @@ func aiLogHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	aiLog("  chrome: %s", m.Line)
+	aiLog("  browser: %s", m.Line)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -480,17 +547,17 @@ func aiOnClipboard() {
 	// Without a connected ChatGPT tab the snip is dropped rather than queued, so it can't be sent unexpectedly later.
 	if last := aiLastSeen.Load(); time.Since(time.Unix(0, last)) > 45*time.Second {
 		if last == 0 {
-			aiLog("snip dropped: no ChatGPT tab has connected since the app started (is chatgpt.com open in Chrome, with the extension on?)")
+			aiLog("snip dropped: no ChatGPT tab has connected since the app started (is chatgpt.com open, with the extension on?)")
 		} else {
 			aiLog("snip dropped: the ChatGPT tab was last heard from %s ago", time.Since(time.Unix(0, last)).Round(time.Second))
 		}
-		showToast("Open chatgpt.com in Chrome", colorError, 4*time.Second)
+		showToast("Open chatgpt.com in your browser", colorError, 4*time.Second)
 		render()
 		return
 	}
 	if seen, _ := aiExtSeen.Load().(string); seen != aiExtWant && seen != "-" {
-		aiLog("snip dropped: Chrome is running extension %s but this app needs %s. Click reload on it in chrome://extensions, then refresh the ChatGPT tab", aiExtLabel(seen), aiExtWant)
-		showToast("Reload extension in Chrome", colorError, 5*time.Second)
+		aiLog("snip dropped: the browser is running extension %s but this app needs %s. Click reload on it in chrome://extensions (Firefox: about:debugging), then refresh the ChatGPT tab", aiExtLabel(seen), aiExtWant)
+		showToast("Reload the browser extension", colorError, 5*time.Second)
 		render()
 		return
 	}
