@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Teleprompter for ChatGPT",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Shows ChatGPT's answers to the questions you type in Teleprompter, humanized by Phrasly.",
   "permissions": [
     "scripting"

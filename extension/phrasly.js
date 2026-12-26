@@ -182,6 +182,97 @@
       .sort((a, b) => b.length - a.length)[0] ?? '';
   }
 
+  // --- The output while it is being written.
+  // Found by what it does, not by where it is or how it is marked: it is the text that grows after Humanize is
+  // clicked. Lines that are simply there (a title, "Humanizing...", tips) don't grow, so they are never taken for it.
+  const SKIP = CONTROL + ', [role="tab"], [role="dialog"], [role="tooltip"], textarea, input, select, noscript, template';
+  const shadowOf = el => {
+    try {
+      return el.openOrClosedShadowRoot ?? globalThis.chrome?.dom?.openOrClosedShadowRoot?.(el) ?? el.shadowRoot;
+    } catch {
+      return el.shadowRoot;
+    }
+  };
+  const inside = el => [...(shadowOf(el)?.childNodes ?? []), ...el.childNodes];
+  // Words under every element of the page, leaving out controls and what isn't shown.
+  function measure() {
+    const sizes = new Map();
+    const walk = el => {
+      let n = 0;
+      for (const k of inside(el)) {
+        if (k.nodeType === Node.TEXT_NODE) n += k.data.trim() ? wordCount(k.data) : 0;
+        else if (k.nodeType === Node.ELEMENT_NODE && !k.matches(SKIP)) n += walk(k);
+      }
+      if (n && !visible(el) && getComputedStyle(el).display !== 'contents') n = 0;
+      if (n) sizes.set(el, n);
+      return n;
+    };
+    walk(document.body);
+    return sizes;
+  }
+  const above = el => el.parentElement ?? el.getRootNode().host ?? null;
+  const isBlock = el => !/^(inline|contents|none)/.test(getComputedStyle(el).display);
+  const flat = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  // Follows one run: each call reads the page again and gives the text that has been growing, or ''.
+  function growthWatcher(answer) {
+    const start = measure(); // taken as the run starts: whatever is there now and stays as it is, isn't the output
+    const source = flat(answer);
+    const grown = (el, sizes) => (sizes.get(el) ?? 0) - (start.get(el) ?? 0);
+    // A short line of its own that never grew, or that repeats the start of the answer (a title made from it).
+    const stray = (el, sizes) => (start.has(el) && grown(el, sizes) === 0 && sizes.get(el) <= 25)
+      || (sizes.get(el) <= 14 && source.includes(flat(el.textContent).replace(/(\.{3}|…)$/, '')) && /(\.{3}|…)\s*$/.test(el.textContent));
+    const read = (el, sizes) => {
+      let out = '';
+      for (const k of inside(el)) {
+        if (k.nodeType === Node.TEXT_NODE) {
+          out += /^pre/.test(getComputedStyle(el).whiteSpace) ? k.data : k.data.replace(/\s+/g, ' ');
+        } else if (k.nodeType === Node.ELEMENT_NODE) {
+          if (k.tagName === 'BR') out += '\n';
+          else if (sizes.has(k)) {
+            const block = isBlock(k);
+            if (block && stray(k, sizes)) continue;
+            out += block ? `\n\n${read(k, sizes)}\n\n` : read(k, sizes);
+          }
+        }
+      }
+      return out;
+    };
+    const seen = { first: 0, times: 0, last: 0, el: null };
+    const next = () => {
+      const sizes = measure();
+      const total = grown(document.body, sizes);
+      if (total < 5) return '';
+      // Down to the innermost element that holds nearly all of the growth; not into the words or sentences themselves.
+      let el = document.body;
+      for (;;) {
+        const child = inside(el).find(k => sizes.has(k) && grown(k, sizes) >= total * 0.8);
+        // Nor into one paragraph of several.
+        if (!child || !isBlock(child) || child.matches('p, li, h1, h2, h3, h4, h5, h6, blockquote')
+          || inside(el).some(k => k !== child && k.tagName === child.tagName && sizes.has(k) && grown(k, sizes) > 0)) break;
+        el = child;
+      }
+      // Once text has been given from one element, later text comes from it or from what also holds it, never from less.
+      if (seen.times >= 2 && seen.el?.isConnected && sizes.has(seen.el)) {
+        for (const from = seen.el; ; el = above(el)) {
+          let a = from;
+          while (a && a !== el) a = above(a);
+          if (a) break;
+        }
+      }
+      const text = tidy(read(el, sizes).replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n'));
+      const n = wordCount(text);
+      if (n > seen.last) {
+        seen.times++;
+        seen.first ||= n;
+      }
+      seen.last = n;
+      seen.el = el;
+      // Grown at least twice, so a line that just appeared isn't shown; and not the answer itself.
+      return seen.times >= 2 && n >= 5 && n > seen.first && !notOutput(text) && !same(text, answer) ? text : '';
+    };
+    return { next, seen };
+  }
+
   // Phrasly's own count of the output, "90 words" under it; null in designs that count the input there.
   function outputWords() {
     const el = [...root().querySelectorAll('p, span, div')].find(e => !e.childElementCount && /^[\d,]+ words$/i.test(e.textContent.trim()) && visible(e));
@@ -189,8 +280,9 @@
   }
   // The final text. What is on the page is taken if Phrasly's count agrees with it; otherwise its Copy button is
   // pressed and the text caught on its way to the clipboard, which stays as it was.
-  async function finalText(answer, step) {
-    const shown = outputText(answer);
+  async function finalText(answer, step, live) {
+    const found = outputText(answer);
+    const shown = live.length > found.length ? live : found; // for when the Copy button gives nothing
     const count = outputWords();
     if (shown && count && Math.abs(wordCount(shown) - count) <= Math.max(2, count * 0.03)) return shown;
     const copy = copyButton();
@@ -317,6 +409,8 @@
       // is busy and it has stayed the same for a moment: a short one if the page offers to copy it.
       let last = '', since = Date.now(), sent = '', sentAt = 0, described = false;
       const clicked = Date.now();
+      const live = growthWatcher(text);
+      const progress = []; // the size of the growing text over time, for the log
       await waitFor(() => {
         const out = outputText(text);
         const now = Date.now();
@@ -324,10 +418,13 @@
           last = out;
           since = now;
         }
-        if (out !== before && out.length > sent.length && wordCount(out) >= 5 && now - sentAt > 300) {
-          if (!sent) step('the text is coming; showing it in the bar as it is written');
-          report({ id, text: out, done: false, stage: 'humanized' });
-          sent = out;
+        // Only while Phrasly works: afterwards scores and tips join the page, and the final text is on its way.
+        const growing = stopButton() ? live.next() : '';
+        if (progress.at(-1)?.[1] !== live.seen.last) progress.push([((now - clicked) / 1000).toFixed(1), live.seen.last]);
+        if (growing.length > sent.length && now - sentAt > 250) {
+          if (!sent) step(`the text is coming in ${describe(live.seen.el)}; showing it in the bar as it is written`);
+          report({ id, text: growing, done: false, stage: 'humanized' });
+          sent = growing;
           sentAt = now;
         }
         if (!described && now - clicked > 25000) {
@@ -340,7 +437,9 @@
         }
         return copyReady() ? now - since > 600 : out && out !== before && now - since > 2000;
       }, 3 * 60 * 1000, 'the humanized text did not appear');
-      const result = await finalText(text, step);
+      step(`words on the page while it was written: ${progress.slice(0, 30).map(([t, n]) => `${t}s ${n}`).join(', ') || 'none'}`);
+      if (!sent) step(`nothing grew on the page, so nothing was shown early (tab ${document.visibilityState}); the page now:\n${describePage()}`);
+      const result = await finalText(text, step, sent);
       if (!result) throw new Error('the humanized text could not be read');
       step(`humanized: ${wordCount(result)} words`);
       report({ id, text: result, done: true, stage: 'humanized' });
