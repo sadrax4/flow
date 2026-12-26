@@ -2,6 +2,11 @@
 // Requests go from here, not the page, so the site's CORS and local-network rules don't apply.
 let config;
 let queue = Promise.resolve(); // answers and log lines, sent to the app in order
+const waiting = new Set(); // ports of ChatGPT tabs waiting for a screenshot
+let spare = null; // a screenshot waiting for a tab: its tab closed as it arrived, or the selected tab is busy
+let heldNoted = 0; // last screenshot logged as waiting, so it's noted once
+const busy = new Set(); // tabs working on a screenshot; a tab is free again once it asks for the next one
+const SPARE_MAX_AGE = 5 * 60 * 1000;
 
 async function getConfig() {
   config ??= await (await fetch(chrome.runtime.getURL('config.json'))).json();
@@ -32,11 +37,102 @@ async function callApp(path, init = {}) {
   return res.json();
 }
 
+// A tab working on a screenshot doesn't poll /wait, so while it does, the worker tells the app now and then that
+// ChatGPT is still there; otherwise a screenshot taken during a long answer would be refused as "not connected".
+let lastBeat = 0;
+function heartbeat() {
+  if (Date.now() - lastBeat < 10000) return;
+  lastBeat = Date.now();
+  callApp('/ping').catch(() => {});
+}
+
 function post(path, body) {
   queue = queue.then(() => callApp(path, { method: 'POST', body: JSON.stringify(body) })).catch(() => {});
 }
 
 const CHATGPT = ['https://chatgpt.com/*', 'https://chat.openai.com/*'];
+
+// With several ChatGPT tabs open, the screenshot goes to the selected tab of the last focused window. A screenshot is never
+// asked in a background tab while a selected ChatGPT tab is busy with the previous one: it waits for that tab.
+async function pickPort() {
+  const focused = await chrome.windows.getLastFocused().catch(() => null);
+  let best = null;
+  let bestScore = -1;
+  for (const port of waiting) {
+    const tab = await chrome.tabs.get(port.sender.tab.id).catch(() => null);
+    // Selected tabs first; otherwise (the Phrasly tab is in front, say) the one the user looked at last.
+    const score = tab ? (tab.active ? 2 : 0) + (tab.windowId === focused?.id ? 1 : 0) + (tab.lastAccessed ?? 0) / 1e14 : 0;
+    if (score > bestScore) {
+      best = port;
+      bestScore = score;
+    }
+  }
+  if (best && bestScore < 2) {
+    const selected = await chrome.tabs.query({ active: true, url: CHATGPT }).catch(() => []);
+    if (selected.some(tab => busy.has(tab.id))) return null;
+  }
+  return best;
+}
+
+async function dispatch(shot, at = Date.now()) {
+  for (;;) {
+    const port = await pickPort();
+    if (!port) {
+      if (waiting.size && heldNoted !== shot.id) {
+        heldNoted = shot.id;
+        post('/log', { line: `question #${shot.id} waits for the selected ChatGPT tab, which is still busy` });
+      }
+      spare = { shot, at };
+      return;
+    }
+    if (!waiting.has(port)) continue; // another screenshot took this tab while this one was choosing
+    waiting.delete(port);
+    try {
+      port.postMessage({ shot });
+      busy.add(port.sender.tab.id);
+      return;
+    } catch {} // that tab just closed; try another
+  }
+}
+
+// Each wait lasts one long poll. Closing or reloading the tab cancels it, so the app keeps the screenshot for a live tab.
+async function serve(port, signal) {
+  let reply = {};
+  try {
+    const shot = await callApp('/wait', { signal });
+    if (shot) await dispatch(shot);
+  } catch (e) {
+    reply = { error: String(e) };
+  }
+  if (waiting.delete(port)) {
+    try {
+      port.postMessage(reply); // no screenshot for this tab: it asks again
+    } catch {}
+  }
+}
+
+chrome.runtime.onConnect.addListener(port => {
+  if (port.name !== 'wait' || !port.sender?.tab) return;
+  const stop = new AbortController();
+  busy.delete(port.sender.tab.id);
+  waiting.add(port);
+  port.onDisconnect.addListener(() => {
+    waiting.delete(port);
+    stop.abort();
+  });
+  if (spare) {
+    const { shot, at } = spare;
+    spare = null;
+    if (Date.now() - at < SPARE_MAX_AGE) {
+      dispatch(shot, at);
+    } else {
+      post('/answer', { id: shot.id, error: 'the ChatGPT tab stayed busy' });
+    }
+  }
+  serve(port, stop.signal);
+});
+
+chrome.tabs.onRemoved.addListener(tabId => busy.delete(tabId));
 
 // With a Phrasly AI Humanizer tab open, a finished answer goes there to be humanized; the bar then shows that version.
 // Without one, the bar keeps ChatGPT's answer.
@@ -98,6 +194,19 @@ async function catchCopy() {
   }
   return { text };
 }
+// Also runs inside the page: pastes a screenshot into the focused chat box. Used in Firefox, where a paste event from
+// the extension reaches the page with an empty clipboard.
+function pasteInFocused(png, name) {
+  let box = document.activeElement;
+  while (box?.shadowRoot?.activeElement) box = box.shadowRoot.activeElement;
+  if (!box || box === document.body) return 'the chat box has no focus';
+  const dt = new DataTransfer();
+  dt.items.add(new File([Uint8Array.from(atob(png), c => c.charCodeAt(0))], name, { type: 'image/png' }));
+  const paste = new ClipboardEvent('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(paste, 'clipboardData', { value: dt });
+  box.dispatchEvent(paste);
+  return 'done';
+}
 async function runInPage(tabId, func, args) {
   try {
     const [res] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func, args });
@@ -148,6 +257,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   switch (msg.type) {
     case 'sleep': // the worker's timers run at full speed even when the tab is in the background
       setTimeout(reply, msg.ms);
+      heartbeat();
       return true;
     case 'log':
       post('/log', { line: msg.line });
@@ -158,14 +268,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     case 'humanize':
       humanize(msg.id, msg.text);
       return false;
-    case 'ping': // keeps in touch with the app, which may have a newer copy of this extension to load
-      callApp('/ping').then(() => reply(), () => reply());
-      return true;
     case 'begin': // a question typed in ChatGPT: the app gives it a number
       callApp('/begin', { method: 'POST' }).then(reply, () => reply(null));
       return true;
     case 'humanizer':
       humanizerTab().then(tab => reply({ open: !!tab }));
+      return true;
+    case 'paste-image':
+      runInPage(_sender.tab.id, pasteInFocused, [msg.png, msg.name]).then(reply);
       return true;
     case 'phrasly-copy':
       runInPage(_sender.tab.id, catchCopy, []).then(r => reply(typeof r === 'string' ? { error: r } : r));
