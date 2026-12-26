@@ -1,9 +1,9 @@
-// Runs on phrasly.ai: once ChatGPT's answer to a snip is ready, puts it into the AI Humanizer
+// Runs on phrasly.ai: once ChatGPT's answer is ready, puts it into the AI Humanizer
 // (phrasly.ai/dashboard/humanizer, with the user's own settings), clicks Humanize and sends the humanized text
-// back to the bar. Every step goes to Teleprompter's log, without the text itself.
+// back to the bar, as it is written and then in its final form. Every step goes to Teleprompter's log, without the text itself.
 // Two designs of the humanizer are handled. The current one shows an input page (the box, Paste Text, Humanize) that
 // turns into a result page once Humanize is clicked: tabs, the output, Stop while it works, then Copy, Draft and a
-// "Clear text" button (in a window under 1024px wide, "New text" at the top) that brings back an empty input box.
+// "Clear text" or "New text" button that brings back an empty input box.
 // The earlier one keeps the box and the output side by side, with a status line ("Waiting for your input...").
 // Wrapped in a function so a second copy in the same tab doesn't clash with the first one's names.
 (() => {
@@ -50,7 +50,7 @@
     return `<${el.tagName.toLowerCase()}${attrs}>${visible(el) ? '' : ' (hidden)'}`;
   }
 
-  // The snip whose answer is being humanized, and the newest one asked for: once a newer answer comes, the bar no
+  // The question whose answer is being humanized, and the newest one asked for: once a newer answer comes, the bar no
   // longer wants this one, so its job stops waiting and the newer one goes next.
   let active = 0;
   let newest = 0;
@@ -105,13 +105,19 @@
   const buttons = () => [...document.querySelectorAll('button, [role="button"]')].filter(b => visible(b) && !b.closest('[inert]'));
   // The humanizer's own buttons, not those of the page around it (the sidebar comes first on the page).
   const own = match => buttons().find(b => root().contains(b) && match(b)) ?? null;
-  const humanizeButton = () => own(b => b.hasAttribute('data-humanizer-primary') && !b.hasAttribute('data-paraphrasing'))
+  const paraphrasing = b => (b.getAttribute('data-paraphrasing') ?? 'false') !== 'false';
+  const humanizeButton = () => own(b => b.hasAttribute('data-humanizer-primary') && !paraphrasing(b))
     ?? own(b => named(b, /^(re-?)?humanize( with ultra)?$/i));
-  const stopButton = () => own(b => b.hasAttribute('data-paraphrasing') || named(b, /^(stop|proofreading\W*)$/i));
-  // On a finished result there's no input box: this button (a bin icon) brings back an empty one. In a narrow window
-  // it's "New text", in the page's header.
+  const stopButton = () => own(b => paraphrasing(b) || named(b, /^(stop|proofreading\W*)$/i));
+  // On a finished result there's no input box: this button ("Clear text", a bin icon, or "New text" in the page's
+  // header) brings back an empty one.
   const startOverButton = () => own(b => named(b, /^(clear|new) text$/i)) ?? buttons().find(b => named(b, /^new text$/i)) ?? null;
   const enabled = b => !!b && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+  // Next to a finished output there is a "Copy" button; while Phrasly works there is "Stop" instead.
+  const copyButton = () => {
+    const all = buttons().filter(b => named(b, /^copy$/i) && enabled(b) && !b.closest('aside, nav, header, [role="dialog"]'));
+    return all.find(b => root().contains(b)) ?? all[0] ?? null;
+  };
 
   // Phrasly's own word count under the input ("38 / 5,000 Words"): it only changes once the page has taken the text.
   const countedWords = () => {
@@ -131,20 +137,76 @@
   const BUSY = /humanizing content|proofreading|checking content|removing watermark|opening editor/i;
   const statusText = () => findText(STATUS)?.data.trim() ?? '';
 
-  // Phrasly writes its output, streamed and then final, into whitespace-pre-wrap blocks. These are the humanizer's
-  // own: not the input box, the score panel or a dialog.
+  // The output is found by its place, not its markup, which Phrasly changes: it is the text right above the row with
+  // Stop or Copy. From that button up, the first level that has such text next to it is the output's.
+  const CONTROL = 'button, [role="button"], [role="tablist"], [role="status"], [role="alert"], nav, aside, header, svg, style, script';
+  // Phrasly's own short lines.
+  const notOutput = t => wordCount(t) < 25 && /content will appear here|can make mistakes|sentences are likely|likely to be written|third-party ai scores/i.test(t);
+  // An element's text without its controls, going down to the part that holds nearly all of it.
+  function prose(el) {
+    for (;;) {
+      if (el.matches(CONTROL) || el.matches('textarea') || !visible(el)) return '';
+      if (!el.querySelector(CONTROL)) return tidy(el.innerText);
+      const kids = [...el.children].map(k => [k, k.matches(CONTROL) ? 0 : wordCount(k.innerText)]).sort((a, b) => b[1] - a[1]);
+      const all = kids.reduce((n, k) => n + k[1], 0);
+      if (!all) return '';
+      if (kids[0][1] < all * 0.8) return tidy([...el.children].map(prose).filter(Boolean).join('\n\n'));
+      el = kids[0][0];
+    }
+  }
+  function textAbove(button) {
+    if (!button) return '';
+    const top = root().contains(button) ? root() : document.body;
+    const at = button.getBoundingClientRect();
+    const x = (at.left + at.right) / 2;
+    for (let el = button; el !== top && el.parentElement; el = el.parentElement) {
+      const texts = [...el.parentElement.children].filter(k => {
+        const r = k.getBoundingClientRect();
+        return k !== el && r.left <= x && x <= r.right && r.top < at.top;
+      }).map(prose).filter(t => wordCount(t) >= 3 && !notOutput(t));
+      if (texts.length) return texts.sort((a, b) => b.length - a.length)[0];
+    }
+    return '';
+  }
+
+  // The blocks Phrasly's earlier designs write their output into: not the input box, the score panel or a dialog.
   const outputBlocks = () => [...root().querySelectorAll('.whitespace-pre-wrap, [role="region"]')].filter(el => visible(el)
     && !el.matches('textarea, [contenteditable="true"]') && !el.querySelector('textarea, [contenteditable="true"]')
     && !el.closest('aside, nav, header, [role="dialog"]'));
-  // The humanized text: the longest of those blocks, leaving out the placeholder ("Humanized content will appear
-  // here...") and the answer itself, which the Original view shows again.
-  const outputText = answer => outputBlocks().map(el => tidy(el.innerText))
-    .filter(t => t && !/content will appear here/i.test(t) && !same(t, answer))
-    .sort((a, b) => b.length - a.length)[0] ?? '';
+  // The humanized text on the page, whole or as far as it is written. The answer itself, which the Original view
+  // shows again, doesn't count.
+  function outputText(answer) {
+    const above = textAbove(stopButton() ?? copyButton());
+    if (above && !same(above, answer)) return above;
+    return outputBlocks().map(el => tidy(el.innerText)).filter(t => t && !notOutput(t) && !same(t, answer))
+      .sort((a, b) => b.length - a.length)[0] ?? '';
+  }
+
+  // Phrasly's own count of the output, "90 words" under it; null in designs that count the input there.
+  function outputWords() {
+    const el = [...root().querySelectorAll('p, span, div')].find(e => !e.childElementCount && /^[\d,]+ words$/i.test(e.textContent.trim()) && visible(e));
+    return el ? Number(el.textContent.replace(/[^\d]/g, '')) : null;
+  }
+  // The final text. What is on the page is taken if Phrasly's count agrees with it; otherwise its Copy button is
+  // pressed and the text caught on its way to the clipboard, which stays as it was.
+  async function finalText(answer, step) {
+    const shown = outputText(answer);
+    const count = outputWords();
+    if (shown && count && Math.abs(wordCount(shown) - count) <= Math.max(2, count * 0.03)) return shown;
+    const copy = copyButton();
+    if (!copy) return shown;
+    copy.setAttribute('data-teleprompter-copy', '');
+    const res = await chrome.runtime.sendMessage({ type: 'phrasly-copy' }).catch(e => ({ error: String(e) }));
+    copy.removeAttribute('data-teleprompter-copy');
+    const copied = tidy(res?.text ?? '');
+    step(`the page shows ${wordCount(shown)} words and counts ${count ?? '?'}; its Copy button gave ${copied ? `${wordCount(copied)} words` : `nothing (${res?.error ?? 'no text'})`}`);
+    return copied && !same(copied, answer) ? copied : shown;
+  }
 
   // Not aria-busy: since the redesign, a background tab keeps the streamed text (marked busy) on screen after the
   // run until the tab is shown again, as its swap to the final text waits for an animation frame.
-  const busy = () => !!stopButton() || BUSY.test(statusText());
+  // Nor the status line once Copy is there: it can stay behind, unseen, after the run.
+  const busy = () => !!stopButton() || (!copyButton() && BUSY.test(statusText()));
   // What the humanizer shows: still busy, an input box, or a finished result with none (the current design).
   const phase = () => (busy() ? 'busy' : inputBox() ? 'input' : enabled(startOverButton()) ? 'result' : null);
   const REFUSAL = /at least \d+ words|under \d+ words|minimum \d+ words|upgrade to continue|limit reached|ran out|no words left|try again/i;
@@ -165,6 +227,10 @@
       `page ${location.pathname}, tab ${document.visibilityState}, humanizer: ${r === document.body ? 'no container' : describe(r)}, showing: ${phase() ?? 'nothing known'}`,
       `input: ${describe(inputBox())}, status: "${statusText()}", Phrasly counts ${countedWords() ?? '?'} words`,
       `buttons: ${buttons().filter(b => r.contains(b) && !b.closest('nav, aside')).slice(0, 25).map(b => `${describe(b)}"${safe(label(b))}"`).join(' | ')}`,
+      `copy button: ${describe(copyButton())}, text above it: ${wordCount(textAbove(copyButton()))} words, Phrasly counts ${outputWords() ?? '?'} output words`,
+      `largest texts: ${[...document.querySelectorAll('main *, #humanizer-container *')].filter(el => !el.querySelector('button') && !el.closest('nav, aside, button') && visible(el))
+        .map(el => [el, wordCount(el.innerText ?? '')]).filter(e => e[1] >= 10).sort((a, b) => b[1] - a[1]).slice(0, 6)
+        .map(([el, n]) => `${describe(el)} .${[...el.classList].slice(0, 6).join('.')} ${n} words`).join(' | ') || 'none'}`,
       `output blocks: ${outputBlocks().slice(0, 6).map(el => `${describe(el)} ${wordCount(el.innerText)} words`).join(', ') || 'none'}`,
       `notices: ${notices().map(safe).join(' | ') || 'none'}`,
     ].join('\n');
@@ -191,7 +257,7 @@
 
   async function job(id, text) {
     const started = Date.now();
-    const step = line => log(`snip #${id} +${((Date.now() - started) / 1000).toFixed(1)}s: phrasly: ${line}`);
+    const step = line => log(`question #${id} +${((Date.now() - started) / 1000).toFixed(1)}s: phrasly: ${line}`);
     active = id;
     try {
       step(`humanizing ${wordCount(text)} words in tab ${location.pathname} (${document.visibilityState})`);
@@ -202,7 +268,7 @@
         at = await waitFor(phase, 15000, 'humanizer input box not found');
       }
       if (at === 'result') {
-        // The previous snip's result is showing, with no input box: start over, as "Clear text" does by hand.
+        // The previous answer's result is showing, with no input box: start over, as "Clear text" does by hand.
         const clear = startOverButton();
         step(`a finished result is showing; clicking ${describe(clear)}"${safe(label(clear))}" for an empty input box`);
         clear.click();
@@ -235,24 +301,47 @@
       // Phrasly answers a refusal ("Text must be at least 30 words.", word limits, upgrade prompts) with a toast;
       // only a message that wasn't on the page before the click counts.
       const shownBefore = new Set(notices());
+      // A Copy button from an earlier output says nothing about this run until the page has been busy with it.
+      const hadCopy = !!copyButton();
+      let worked = false;
+      const copyReady = () => copyButton() && (!hadCopy || worked);
       button.click();
       const refusal = () => notices().find(t => REFUSAL.test(t) && !shownBefore.has(t));
-      await waitFor(() => busy() || outputText(text) !== before || refusal(), 12000, '').catch(() => {
+      await waitFor(() => busy() || copyReady() || outputText(text) !== before || refusal(), 12000, '').catch(() => {
         throw new Error(notices()[0] ?? 'the humanizer did not start');
       });
       if (!busy() && refusal()) throw new Error(refusal());
       step(`working (${stopButton() ? `"${safe(label(stopButton()))}" showing` : `status "${statusText()}"`})`);
 
-      // Done once nothing is busy and the output has stayed the same for 2s (a hidden tab gets it all at the end).
-      let last = '', since = Date.now();
-      const result = await waitFor(() => {
+      // The output goes to the bar while it is written (a hidden tab gets it all at the end). It is done once nothing
+      // is busy and it has stayed the same for a moment: a short one if the page offers to copy it.
+      let last = '', since = Date.now(), sent = '', sentAt = 0, described = false;
+      const clicked = Date.now();
+      await waitFor(() => {
         const out = outputText(text);
+        const now = Date.now();
         if (out !== last) {
           last = out;
-          since = Date.now();
+          since = now;
         }
-        return !busy() && out && out !== before && Date.now() - since > 2000 ? out : null;
+        if (out !== before && out.length > sent.length && wordCount(out) >= 5 && now - sentAt > 300) {
+          if (!sent) step('the text is coming; showing it in the bar as it is written');
+          report({ id, text: out, done: false, stage: 'humanized' });
+          sent = out;
+          sentAt = now;
+        }
+        if (!described && now - clicked > 25000) {
+          described = true;
+          step(`not finished after 25s; the page now:\n${describePage()}`);
+        }
+        if (busy()) {
+          worked = true;
+          return false;
+        }
+        return copyReady() ? now - since > 600 : out && out !== before && now - since > 2000;
       }, 3 * 60 * 1000, 'the humanized text did not appear');
+      const result = await finalText(text, step);
+      if (!result) throw new Error('the humanized text could not be read');
       step(`humanized: ${wordCount(result)} words`);
       report({ id, text: result, done: true, stage: 'humanized' });
     } catch (e) {
@@ -272,12 +361,12 @@
     }
   }
 
-  // One job at a time; a newer snip's answer ends the one running and goes next, and only the newest waits.
+  // One job at a time; a newer answer ends the one running and goes next, and only the newest waits.
   let chain = Promise.resolve();
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg?.type !== 'humanize' || !current()) return false;
     newest = msg.id;
-    chain = chain.then(() => (msg.id === newest ? job(msg.id, msg.text) : log(`snip #${msg.id}: phrasly: skipped, a newer answer came`)));
+    chain = chain.then(() => (msg.id === newest ? job(msg.id, msg.text) : log(`question #${msg.id}: phrasly: skipped, a newer answer came`)));
     reply({ accepted: true });
     return false;
   });

@@ -1,6 +1,5 @@
-// Runs on chatgpt.com: takes each screenshot from Teleprompter, sends it with the prompt,
-// and streams the answer text back to the bar as it is written. With a Phrasly humanizer tab open, the answer to a
-// question the user types into ChatGPT goes the same way: to Phrasly, then to the bar.
+// Runs on chatgpt.com: with a Phrasly humanizer tab open, takes ChatGPT's answer to each question the user types,
+// sends it to Phrasly, and the humanized version goes to the bar.
 // Selectors cover ChatGPT's current composer (data-mobile-composer-*) and the older one (#prompt-textarea).
 // Every step goes to Teleprompter's log (%APPDATA%\Teleprompter\chatgpt-log.txt), without any chat text.
 // Wrapped in a function so a second copy in the same tab doesn't clash with the first one's names.
@@ -16,7 +15,7 @@
   const PHRASLY_MIN_WORDS = 30;
   const PHRASLY_MIN_CHARS = 50;
   const STOPPED = 'stopped: a newer question came';
-  // The pending note belongs to one snip; an older one's clean-up must not remove a newer snip's note.
+  // The pending note belongs to one question; an older one's clean-up must not remove a newer one's note.
   function clearPending(id) {
     try {
       if (JSON.parse(sessionStorage.getItem(PENDING))?.id === id) sessionStorage.removeItem(PENDING);
@@ -113,13 +112,6 @@
       || findAll('[data-testid="send-button"], #composer-submit-button').find(b => !isStop(b)) || null;
   }
 
-  function sendButton() {
-    const b = anySendButton();
-    const ready = b && !b.disabled && !b.hidden && !b.hasAttribute('data-visually-disabled')
-      && b.getAttribute('aria-disabled') !== 'true';
-    return ready ? b : null;
-  }
-
   // Page structure only (element and attribute names, no chat text), logged by the app when a step fails.
   function describePage() {
     const names = {};
@@ -139,73 +131,9 @@
       'newest messages: ' + (findAll(MESSAGE).slice(-4).map(m => `${describe(m)} containing ` +
         [...m.querySelectorAll('*')].filter(el => [...el.attributes].some(a => a.name.startsWith('data-'))).slice(0, 8).map(describe).join(' ')
       ).join(' || ') || 'none'),
-      'composer area: ' + describeComposer(),
       'data attributes: ' + Object.entries(names).sort((a, b) => b[1] - a[1]).slice(0, 120).map(([n, c]) => `${n}:${c}`).join(' '),
     ].join('\n');
   }
-
-  // The whole composer area: the box's highest ancestor that is still a small part of the window,
-  // so it takes in the row of attachment previews but not the conversation.
-  function composerArea() {
-    const ed = editor();
-    if (!ed) return null;
-    let area = ed;
-    for (let el = ed.parentElement; el && el !== document.body; el = el.parentElement) {
-      if (el.getBoundingClientRect().height > innerHeight * 0.45) break;
-      area = el;
-    }
-    return area;
-  }
-
-  // Hidden attachment fields (logged-in web composer: fileAttachments, pendingFileUploads; logged out:
-  // imageAttachments, pendingImageUploads) and upload flags such as data-octane-auth-file-upload-pending.
-  const attachmentFields = area => [...area.querySelectorAll('input[type="hidden"]')].filter(i => /attachment|upload/i.test(i.name));
-  const filled = v => !!v && v !== '[]' && v !== '{}';
-  const pendingFlags = area => [area, ...area.querySelectorAll('*')]
-    .flatMap(el => [...el.attributes].filter(a => /upload-pending/.test(a.name)).map(a => a.name));
-
-  // Changes as soon as an image is pasted: attachment fields or flags, the composer's layout (the app switches
-  // to a stacked layout with a row of previews), or the number of elements and pictures in the composer.
-  function attachmentState(forLog = false) {
-    const area = composerArea();
-    if (!area) return 'no composer';
-    const layout = [];
-    for (let el = editor(); el && el !== area.parentElement; el = el.parentElement) {
-      for (const a of el.attributes) if (/layout|rows|attach|upload/i.test(a.name)) layout.push(`${a.name}=${a.value}`);
-    }
-    return [
-      ...attachmentFields(area).map(i => `${i.name}=${forLog ? i.value.length : i.value}`),
-      ...pendingFlags(area),
-      ...layout,
-      `elements=${area.querySelectorAll('*').length}`,
-      `pictures=${area.querySelectorAll('img, canvas, video, [style*="background-image"]').length}`,
-    ].join(' ');
-  }
-
-  // Still uploading: ChatGPT ignores a send until every pending upload is done.
-  function uploading(area) {
-    return pendingFlags(area).length > 0 || attachmentFields(area).some(i => /^pending/i.test(i.name) && filled(i.value));
-  }
-  const attachedAndUploaded = area =>
-    !uploading(area) && attachmentFields(area).some(i => /attachments$/i.test(i.name) && filled(i.value));
-
-  // Waits until a value stops changing for `quietMs` (an upload's progress shows as changes in the composer).
-  async function settle(read, quietMs, maxMs) {
-    const end = Date.now() + maxMs;
-    let last = read(), since = Date.now();
-    while (Date.now() < end && Date.now() - since < quietMs) {
-      await sleep(150);
-      const now = read();
-      if (now !== last) {
-        last = now;
-        since = Date.now();
-      }
-    }
-  }
-
-  // The composer's elements with their attributes (no text), for the log when the paste isn't seen.
-  const describeComposer = () => [...(composerArea()?.querySelectorAll('*') ?? [])]
-    .filter(el => el.attributes.length).slice(0, 40).map(describe).join(' | ');
 
   // Long chats keep only part of the history on the page, so the answer is found as an assistant message that
   // wasn't there before the question was sent (by its id, which a redrawn old message keeps), not by counting.
@@ -247,55 +175,8 @@
     }
   }
 
-  async function pasteImage(png, name, step) {
-    const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
-    const dt = new DataTransfer();
-    dt.items.add(new File([bytes], name, { type: 'image/png' }));
-    const paste = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-    editor().focus();
-    if (paste.clipboardData?.files.length) {
-      editor().dispatchEvent(paste);
-      return;
-    }
-    // Firefox hands the page an empty clipboard here, so there the paste is made inside the page itself.
-    const how = await chrome.runtime.sendMessage({ type: 'paste-image', png, name }).catch(e => String(e));
-    if (how !== 'done') step(`pasting inside the page: ${how}`);
-  }
-
   // An emptied rich-text box still holds a line break, so whitespace doesn't count.
   const boxLength = el => (!el ? '?' : (el instanceof HTMLTextAreaElement ? el.value : el.innerText).trim().length);
-
-  function clearBox() {
-    const el = editor();
-    el.focus();
-    if (el instanceof HTMLTextAreaElement) {
-      el.select();
-      if (!document.execCommand('delete')) {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '');
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      return;
-    }
-    window.getSelection().selectAllChildren(el);
-    document.execCommand('delete');
-  }
-
-  function typeAtEnd(text) {
-    const el = editor();
-    el.focus();
-    if (el instanceof HTMLTextAreaElement) {
-      el.setSelectionRange(el.value.length, el.value.length);
-      if (!document.execCommand('insertText', false, text)) {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, el.value + text);
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      return;
-    }
-    const sel = window.getSelection();
-    sel.selectAllChildren(el);
-    sel.collapseToEnd();
-    document.execCommand('insertText', false, text);
-  }
 
   // An answer's text block. The role marker is either the whole message (web composer) or only its
   // "ChatGPT said:" heading (the logged-in app); then the answer is the last response block after the heading,
@@ -327,91 +208,7 @@
 
   function stepper(id) {
     const start = Date.now();
-    return text => log(`snip #${id} +${((Date.now() - start) / 1000).toFixed(1)}s: ${text}`);
-  }
-
-  async function handle(shot, step) {
-    step(`reached the ChatGPT tab ${where()}`);
-    const box = await waitFor(editor, 15000, 'chat box not found');
-    step(`chat box ${describe(box)} in ${describe(composer())}`);
-    const ctx = {}; // what was on the page just before sending, filled in below
-
-    const leftover = boxLength(editor());
-    if (leftover) {
-      clearBox();
-      step(`cleared ${leftover} characters left in the chat box (now ${boxLength(editor())})`);
-    }
-    // Paste like a user would, once: ChatGPT takes pasted images, and attaching another way as well added it twice.
-    const before = attachmentState();
-    step(`composer before pasting: ${attachmentState(true)}`);
-    await pasteImage(shot.png, `screenshot-${shot.id}.png`, step);
-    try {
-      await waitFor(() => attachmentState() !== before, 10000, '');
-      step(`image pasted (${attachmentState(true)})`);
-    } catch {
-      step(`no sign of the pasted image after 10s; going on. Composer: ${describeComposer()}`);
-    }
-    const area = composerArea();
-    if (area && attachmentFields(area).length) {
-      await waitFor(() => composerArea() && attachedAndUploaded(composerArea()), 2 * 60 * 1000, 'image upload did not finish');
-    } else {
-      await settle(attachmentState, 1500, 30000);
-    }
-    step(`upload finished (${attachmentState(true)})`);
-    if (shot.prompt) {
-      typeAtEnd(shot.prompt);
-      step(`prompt typed, the box now holds ${boxLength(editor())} characters`);
-    }
-    if (generating()) {
-      step('ChatGPT is still answering the previous question; waiting for it to finish');
-      await waitFor(() => !generating(), 5 * 60 * 1000, 'ChatGPT kept answering the previous question');
-    }
-    ctx.known = keysOf(assistantMessages());
-    ctx.lastBefore = answerText(assistantMessages().at(-1) ?? document.createElement('i'));
-    ctx.questionsBefore = keysOf(userMessages());
-    // Sending may load a new page; the copy of this script there picks the answer up from this note.
-    const ids = set => [...set].filter(k => typeof k === 'string');
-    sessionStorage.setItem(PENDING, JSON.stringify({ id: shot.id, at: Date.now(), known: ids(ctx.known), questions: ids(ctx.questionsBefore) }));
-    await submit(step, ctx.questionsBefore);
-    ctx.sentAt = Date.now();
-    // In a background tab ChatGPT may only show the answer once it is complete, and thinking can take minutes.
-    let described = false;
-    await waitFor(() => {
-      if (!described && Date.now() - ctx.sentAt > 20000) {
-        described = true;
-        step(`no new answer on the page after 20s; the page now:\n${describePage()}`);
-      }
-      return ourAnswer(ctx);
-    }, 4 * 60 * 1000, 'no answer');
-    step(`answer started in ${describe(ourAnswer(ctx))}`);
-    await streamAnswer(shot.id, step, ctx);
-  }
-
-  // Accepted once ChatGPT empties the box, shows the new question, or starts answering.
-  const accepted = questionsBefore => fresh(userMessages(), questionsBefore).length > 0 || generating() || boxLength(editor()) === 0;
-
-  // Click send; if ChatGPT doesn't take it, press Enter, then submit the form, checking after each try.
-  async function submit(step, questionsBefore) {
-    const button = await waitFor(sendButton, 60000, '').catch(() => null);
-    const tries = [
-      [`clicking send ${describe(button ?? anySendButton())}`, () => (button ?? anySendButton())?.click()],
-      ['pressing Enter', () => editor()?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }))],
-      ['submitting the form', () => {
-        const form = editor()?.form;
-        form?.requestSubmit(form.querySelector(SEND) ?? undefined);
-      }],
-    ];
-    for (const [what, act] of tries) {
-      step(what);
-      act();
-      try {
-        await waitFor(() => accepted(questionsBefore), 8000, '');
-        step('sent');
-        return;
-      } catch {}
-      if (!composer()) return; // the page is moving to the new chat; the copy there follows the answer
-    }
-    throw new Error('could not send');
+    return text => log(`question #${id} +${((Date.now() - start) / 1000).toFixed(1)}s: ${text}`);
   }
 
   // Whether a Phrasly humanizer tab is open; if so, ChatGPT's text isn't shown, only Phrasly's version of it.
@@ -489,8 +286,8 @@
   }
 
   // After a page change mid-answer: give the answer a moment to start streaming, then follow it.
-  // Runs beside the wait for new snips, never in its way: a new snip or typed question calls it off. A note is
-  // followed only once and only within 2 minutes of sending, so a page that keeps reloading can't hold the tab up.
+  // A newer question calls it off. A note is followed only once and only within 2 minutes of sending, so a page
+  // that keeps reloading can't hold the tab up.
   let following = 0; // goes up with each new question; whoever holds an older number stops
   let followed = 0; // the number whose answer is being followed right now, or 0
   async function resumePending() {
@@ -528,13 +325,12 @@
   }
 
   // --- Questions the user types into ChatGPT.
-  // A click or Enter by the user (never this script's own) notes what is on the page and then watches it for a
+  // A click or Enter by the user notes what is on the page and then watches it for a
   // while: a new question, or a new answer being written ("Try again"), makes it one to follow. Opening an old chat
   // also brings new messages onto the page, but nothing is being answered there, so it is left alone.
   const TYPED = 'teleprompter-typed'; // when the user last pressed something, in case sending loads a new page
   const WATCH_MS = 15000;
   let watch = null;
-  let handling = false; // a snip is being asked in this tab
 
   // The open chat's id; null on a new chat, also while ChatGPT gives it a temporary "WEB:..." one.
   function chatId() {
@@ -553,7 +349,7 @@
       for (const type of ['keydown', 'click']) window.removeEventListener(type, onUserAction, true);
       return;
     }
-    if (!e.isTrusted || handling || !(e.target instanceof Element)) return;
+    if (!e.isTrusted || !(e.target instanceof Element)) return;
     let sends; // this action itself sends what is in the box
     if (e.type === 'keydown') {
       if (e.key !== 'Enter' || e.isComposing) return;
@@ -563,7 +359,9 @@
     }
     sessionStorage.setItem(TYPED, String(Date.now()));
     // A second press right after the first must not take the question just sent for an old one.
-    if (watch && (watch.sends || Date.now() - watch.at < 3000)) {
+    // In another chat opened meanwhile, though, everything on the page is old and must be noted afresh.
+    const sameChat = watch && (watch.chat === chatId() || (watch.sends && !watch.chat));
+    if (sameChat && (watch.sends || Date.now() - watch.at < 3000)) {
       watch.sends ||= sends;
       watch.until = Date.now() + WATCH_MS;
       return;
@@ -581,11 +379,12 @@
     while (watch && Date.now() < watch.until) {
       await sleep(250);
       if (!current()) return;
-      if (handling || !watch) break;
       const asked = fresh(userMessages(), watch.questionsBefore).length;
-      const answering = generating() && (asked || (!followed && fresh(assistantMessages(), watch.known).length));
+      // Not when another chat was opened while an answer was still being written: its messages are new here, but old.
+      const here = !watch.chat || watch.chat === chatId();
+      const answering = here && generating() && (asked || (!followed && fresh(assistantMessages(), watch.known).length));
       // Also without a recognisable stop button, once exactly one question joins the chat it was sent in.
-      const sent = watch.sends && asked === 1 && (!watch.chat || watch.chat === chatId());
+      const sent = watch.sends && asked === 1 && here;
       if (answering || sent) {
         const ctx = watch;
         watch = null;
@@ -615,7 +414,7 @@
         log('a question typed in ChatGPT was left alone: no Phrasly humanizer tab is open');
         return;
       }
-      // The app gives it a number, like a snip's; none if the app isn't running or its password isn't entered.
+      // The app gives it a number; none if the app isn't running or its password isn't entered.
       id = (await chrome.runtime.sendMessage({ type: 'begin' }))?.id;
       if (!id) return;
       const step = stepper(id);
@@ -628,7 +427,7 @@
     } catch (e) {
       if (!id) return; // the extension was reloaded
       if (e.message === STOPPED) {
-        log(`snip #${id}: stopped following it: ${left ? 'another chat was opened' : 'a newer question came'}`);
+        log(`question #${id}: stopped following it: ${left ? 'another chat was opened' : 'a newer question came'}`);
         clearPending(id);
       } else {
         fail(id, e);
@@ -648,48 +447,14 @@
     }
   }
 
-  // Asks the extension's worker for the next snip; with several ChatGPT tabs it picks one of them.
-  function nextShot() {
-    return new Promise(resolve => {
-      let port;
-      try {
-        port = chrome.runtime.connect({ name: 'wait' });
-      } catch {
-        resolve({ gone: true }); // extension reloaded; the new copy takes over after a page refresh
-        return;
-      }
-      port.onMessage.addListener(msg => {
-        port.disconnect();
-        resolve(msg);
-      });
-      port.onDisconnect.addListener(() => resolve({ error: 'extension worker restarted' }));
-    });
-  }
-
   async function main() {
     log(`ready on ${where()}`);
-    watchUser(); // these two run beside the wait for new snips
+    watchUser();
     resumePending();
-    for (;;) {
-      if (!current()) return;
-      const asked = Date.now();
-      const msg = await nextShot();
-      if (msg.gone) return;
-      if (!msg.shot) {
-        // The app isn't running or the worker restarted; a quick empty reply is never repeated in a tight loop.
-        if (msg.error || Date.now() - asked < 1000) await sleep(3000);
-        continue;
-      }
-      following++; // an earlier answer still being followed stops here
-      handling = true;
-      const step = stepper(msg.shot.id);
-      try {
-        await handle(msg.shot, step);
-      } catch (e) {
-        fail(msg.shot.id, e);
-      } finally {
-        handling = false;
-      }
+    // So the app, when it starts or updates while this tab is open, can hand over its copy of the extension.
+    while (current()) {
+      await chrome.runtime.sendMessage({ type: 'ping' }).catch(() => {});
+      await sleep(10000);
     }
   }
 

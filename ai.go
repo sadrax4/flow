@@ -5,17 +5,12 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/png"
 	"io"
 	"io/fs"
 	"net"
@@ -26,10 +21,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode/utf8"
-	"unsafe"
 )
 
 // The ChatGPT side is a small browser extension, written out next to the settings for "Load unpacked".
@@ -38,43 +31,25 @@ import (
 var extensionFiles embed.FS
 
 const (
-	aiPort   = 38457
-	aiPrompt = "Answer the question shown in this screenshot directly and briefly, in the same language as the question."
+	aiPort = 38457
 
-	wmClipboardUpdate = 0x031D
-	wmAIAnswer        = 0x8001 // WM_APP+1
-	wmAIError         = 0x8002
-	wmAIBegin         = 0x8003
-	fallbackTimer     = 40 // shows ChatGPT's answer if Phrasly's version doesn't come in time
-	cfDIB             = 8
+	wmAIAnswer    = 0x8001 // WM_APP+1
+	wmAIError     = 0x8002
+	wmAIBegin     = 0x8003
+	fallbackTimer = 40 // shows ChatGPT's answer if Phrasly's version doesn't come in time
 
-	processQueryLimitedInformation = 0x1000
-	shotMaxAge                     = 5 * time.Minute // a snip may wait this long for a ChatGPT tab busy with the previous one
-	aiLogMax                       = 512 << 10       // the log keeps its newer half once it grows past this
+	aiLogMax = 512 << 10 // the log keeps its newer half once it grows past this
 )
 
 var (
-	pSendMessageW               = user32.NewProc("SendMessageW")
-	pAddClipboardFormatListener = user32.NewProc("AddClipboardFormatListener")
-	pRegisterClipboardFormatW   = user32.NewProc("RegisterClipboardFormatW")
-	pIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
-	pGetClipboardOwner          = user32.NewProc("GetClipboardOwner")
-	pGetWindowThreadProcessId   = user32.NewProc("GetWindowThreadProcessId")
-	pOpenProcess                = kernel32.NewProc("OpenProcess")
-	pCloseHandle                = kernel32.NewProc("CloseHandle")
-	pQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
+	pSendMessageW = user32.NewProc("SendMessageW")
 
 	aiToken    string
-	aiTestMode string       // "1" only in test builds (-ldflags "-X main.aiTestMode=1"): TELEPROMPTER_ANY_IMAGE then works
-	cfPNG      uintptr      // registered "PNG" clipboard format, offered by some screenshot tools
 	aiLastSeen atomic.Int64 // unix nanos of the extension's last request
 	aiExtWant  string       // extension version embedded in this exe
 	aiExtSeen  atomic.Value // version the connected extension reports ("" before 1.1.0, "-" until it first asks); differs until Chrome reloads it
 	aiNextID   atomic.Int64
-	aiCurrent  atomic.Int64 // id of the newest screenshot or typed question; older answers are ignored
-
-	aiShots   = make(chan aiShot, 1) // only the newest screenshot waits for the extension
-	aiShotsMu sync.Mutex
+	aiCurrent  atomic.Int64 // id of the newest question; older answers are ignored
 
 	aiBeginMu sync.Mutex // one wmAIBegin at a time
 	aiBegun   int64      // the id the UI thread gave it; 0 while the bar is locked
@@ -86,24 +61,15 @@ var (
 	aiReloadAsked sync.Map // extension versions already asked to reload themselves in this run
 
 	aiLogMu        sync.Mutex
-	aiLogStarted   atomic.Int64 // newest snip whose arriving answer was logged
+	aiLogStarted   atomic.Int64 // newest question whose arriving answer was logged
 	aiRefusedLogAt atomic.Int64 // unix nanos of the last logged refusal, so a busy website can't flood the log
 
 	// UI thread only.
-	aiFallbackID    int64 // snip whose ChatGPT answer waits for Phrasly's version
+	aiFallbackID    int64 // question whose ChatGPT answer waits for Phrasly's version
 	aiFallbackText  string
-	aiFallbackShown int64 // snip whose ChatGPT answer was shown because Phrasly's version didn't come
+	aiFallbackShown int64 // question whose ChatGPT answer was shown because Phrasly's version didn't come
 	aiShownID       int64
-	aiLastHash      [32]byte
-	aiLastHashAt    time.Time
 )
-
-type aiShot struct {
-	ID     int64     `json:"id"`
-	PNG    string    `json:"png"`
-	Prompt string    `json:"prompt"`
-	at     time.Time // when it was taken; stale ones are dropped
-}
 
 type aiReply struct {
 	ID    int64  `json:"id"`
@@ -113,7 +79,8 @@ type aiReply struct {
 	Debug string `json:"debug"` // page structure sent with an error, written to the log
 	// "" for ChatGPT's answer. With a Phrasly humanizer tab open the bar shows no text until Phrasly's version:
 	// the extension sends "answering" (no text), "humanize-pending" with ChatGPT's text (shown if Phrasly's
-	// version doesn't come in time), "humanizing", then "humanized" with Phrasly's text, or an error with
+	// version doesn't come in time), "humanizing", then "humanized" with Phrasly's text (many times while it is
+	// being written, and Done with the final one), or an error with
 	// "humanize" and ChatGPT's text to show instead.
 	Stage string `json:"stage"`
 }
@@ -126,15 +93,11 @@ func aiStart() {
 	if b, err := extensionFiles.ReadFile("extension/manifest.json"); err == nil && json.Unmarshal(b, &manifest) == nil {
 		aiExtWant = manifest.Version
 	}
-	cfPNG = call(pRegisterClipboardFormatW, uintptr(unsafe.Pointer(str("PNG"))))
 	aiLog("TeleprompterAI started; it needs extension %s, loaded from %s (Chrome) or %s (Firefox)", aiExtWant,
 		aiShortPath(aiExtensionDir(aiChromeDir)), aiShortPath(aiExtensionDir(aiFirefoxDir)))
 	if err := aiWriteExtension(); err != nil {
 		aiLog("could not write the extension folder: %v", err)
 		showToast("Could not write the ChatGPT extension", colorError, 4*time.Second)
-	}
-	if call(pAddClipboardFormatListener, hMain) == 0 {
-		aiLog("could not watch the clipboard, so snips will not be noticed")
 	}
 	go aiServe()
 }
@@ -185,8 +148,6 @@ func aiShortPath(p string) string {
 
 func aiMessage(msg uint32, wp, lp uintptr) bool {
 	switch msg {
-	case wmClipboardUpdate:
-		aiOnClipboard()
 	case wmAIBegin:
 		aiBegun = aiBeginTyped()
 	case wmAIAnswer:
@@ -296,7 +257,7 @@ func aiPostError(msg string) {
 
 func aiServe() {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/wait", aiWaitHandler)
+	mux.HandleFunc("/wait", aiPingHandler)
 	mux.HandleFunc("/begin", aiBeginHandler)
 	mux.HandleFunc("/answer", aiAnswerHandler)
 	mux.HandleFunc("/log", aiLogHandler)
@@ -332,32 +293,17 @@ func aiAuthorized(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// Keeps only the newest screenshot; a shot handed back after a failed delivery never replaces a newer one.
-func aiOffer(s aiShot) {
-	aiShotsMu.Lock()
-	defer aiShotsMu.Unlock()
-	select {
-	case old := <-aiShots:
-		if old.ID > s.ID {
-			s = old
-		}
-	default:
-	}
-	aiShots <- s
-}
-
-// Long poll: answers with the next screenshot, or 204 after 20s (under the extension worker's 30s fetch limit).
-func aiWaitHandler(w http.ResponseWriter, r *http.Request) {
+// The extension checks in every 10s. If it isn't the version this app carries, a 409 makes it reload itself, picking up
+// the copy aiStart wrote. Asked once per version, so an extension loaded from some other folder can't loop. Versions
+// before 1.6.0 ask for screenshots on /wait instead; there are none any more, so they only get the update.
+func aiPingHandler(w http.ResponseWriter, r *http.Request) {
 	if !aiAuthorized(w, r) {
 		return
 	}
-	// The polling tab's extension is the one that will handle the next snip.
 	ver := r.Header.Get("X-TP-Ext")
 	if aiExtSeen.Swap(ver) != ver {
 		aiLog("the browser is running extension %s; this app needs %s", aiExtLabel(ver), aiExtWant)
 	}
-	// From 1.3.0 the extension reloads itself on a 409, picking up the copy aiStart wrote. Asked once per version,
-	// so an extension loaded from some other folder can't loop; versions before 1.3.0 just retry.
 	if ver != aiExtWant && ver != "" {
 		if _, asked := aiReloadAsked.LoadOrStore(ver, true); !asked {
 			aiLog("asking the browser to load extension %s from disk in place of %s", aiExtWant, ver)
@@ -365,37 +311,10 @@ func aiWaitHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	timeout := time.NewTimer(20 * time.Second)
-	defer timeout.Stop()
-	defer func() { aiLastSeen.Store(time.Now().UnixNano()) }()
-	for {
-		select {
-		case s := <-aiShots:
-			if time.Since(s.at) > shotMaxAge {
-				aiLog("snip #%d dropped: no ChatGPT tab took it within %s", s.ID, shotMaxAge)
-				if s.ID == aiCurrent.Load() {
-					aiPostError("ChatGPT didn't take the snip")
-				}
-				continue
-			}
-			w.Header().Set("Content-Type", "application/json")
-			if err := json.NewEncoder(w).Encode(s); err != nil {
-				aiLog("snip #%d: handing it to the browser failed (%v), keeping it for the next try", s.ID, err)
-				aiOffer(s)
-			} else {
-				aiLog("snip #%d handed to the browser", s.ID)
-			}
-			return
-		case <-timeout.C:
-			w.WriteHeader(http.StatusNoContent)
-			return
-		case <-r.Context().Done():
-			return
-		}
-	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
-// The user typed a question into ChatGPT: it gets the next id and its answer comes through /answer like a snip's.
+// The user typed a question into ChatGPT: it gets the next id, and its answer comes through /answer.
 // Replies 204 while the bar is locked, and the extension then leaves the question alone.
 func aiBeginHandler(w http.ResponseWriter, r *http.Request) {
 	if !aiAuthorized(w, r) {
@@ -427,8 +346,8 @@ func aiBeginTyped() int64 {
 	}
 	id := aiNextID.Add(1)
 	aiCurrent.Store(id)
-	aiLog("snip #%d: a question typed in ChatGPT, not a screenshot", id)
-	autoActive = false // as for a snip: the previous answer stops moving
+	aiLog("question #%d typed in ChatGPT", id)
+	autoActive = false // the previous answer stops moving; the new one starts it again
 	showToast("Asking ChatGPT...", colorAccent, 3*time.Second)
 	render()
 	return id
@@ -449,32 +368,33 @@ func aiAnswerHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case a.Error != "" && a.Stage == "humanize":
-		aiLog("snip #%d: Phrasly could not humanize the answer: %s", a.ID, a.Error)
+		aiLog("question #%d: Phrasly could not humanize the answer: %s", a.ID, a.Error)
 		if a.Debug != "" {
 			aiLog("Phrasly page at that moment:\n%s", a.Debug)
 		}
 	case a.Error != "":
-		aiLog("snip #%d failed in the browser: %s", a.ID, a.Error)
+		aiLog("question #%d failed in the browser: %s", a.ID, a.Error)
 		if a.Debug != "" {
 			aiLog("ChatGPT page at that moment:\n%s", a.Debug)
 		}
 	case a.Stage == "answering":
-		aiLog("snip #%d: ChatGPT is answering; the bar waits for Phrasly's version", a.ID)
+		aiLog("question #%d: ChatGPT is answering; the bar waits for Phrasly's version", a.ID)
 	case a.Stage == "humanize-pending":
-		aiLog("snip #%d: ChatGPT answered (%d characters); waiting up to %s for Phrasly's version", a.ID,
+		aiLog("question #%d: ChatGPT answered (%d characters); waiting up to %s for Phrasly's version", a.ID,
 			utf8.RuneCountInString(a.Text), aiFallbackWait(a.Text))
 	case a.Stage == "humanizing":
-		aiLog("snip #%d: Phrasly is humanizing the answer", a.ID)
+		aiLog("question #%d: Phrasly is humanizing the answer", a.ID)
+	case a.Stage == "humanized" && !a.Done: // still being written; the extension logs the start of it
 	case a.Stage == "humanized":
-		aiLog("snip #%d humanized by Phrasly: %d characters", a.ID, utf8.RuneCountInString(a.Text))
+		aiLog("question #%d humanized by Phrasly: %d characters", a.ID, utf8.RuneCountInString(a.Text))
 	case a.Done:
-		aiLog("snip #%d answered: %d characters", a.ID, utf8.RuneCountInString(a.Text))
+		aiLog("question #%d answered: %d characters", a.ID, utf8.RuneCountInString(a.Text))
 	case aiLogStarted.Swap(a.ID) != a.ID:
-		aiLog("snip #%d: answer arriving in the bar", a.ID)
+		aiLog("question #%d: answer arriving in the bar", a.ID)
 	}
 	if a.ID != aiCurrent.Load() {
 		if a.Done || a.Error != "" {
-			aiLog("snip #%d: answer not shown, a newer snip was taken", a.ID)
+			aiLog("question #%d: answer not shown, a newer question was asked", a.ID)
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -484,13 +404,6 @@ func aiAnswerHandler(w http.ResponseWriter, r *http.Request) {
 	aiMu.Unlock()
 	call(pPostMessageW, hMain, wmAIAnswer, 0, 0)
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// The extension's heartbeat while a tab is busy with a snip; aiAuthorized notes the contact.
-func aiPingHandler(w http.ResponseWriter, r *http.Request) {
-	if aiAuthorized(w, r) {
-		w.WriteHeader(http.StatusNoContent)
-	}
 }
 
 // Progress lines from the extension, so the steps inside ChatGPT are in the same log.
@@ -511,177 +424,6 @@ func aiLogHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	aiLog("  browser: %s", m.Line)
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func aiOnClipboard() {
-	isDIB := call(pIsClipboardFormatAvailable, cfDIB) != 0
-	isPNG := !isDIB && cfPNG != 0 && call(pIsClipboardFormatAvailable, cfPNG) != 0
-	if !(isDIB || isPNG) {
-		return
-	}
-	owner, fromSnip := aiClipboardOwner()
-	if !fromSnip {
-		aiLog("image copied by %s: ignored, only Win+Shift+S snips are sent", owner)
-		return
-	}
-	if locked {
-		aiLog("snip from %s ignored: the password has not been entered yet", owner)
-		showToast("Enter the password first", colorWarn, 2*time.Second)
-		render()
-		return
-	}
-	format, kind := uintptr(cfDIB), "bitmap"
-	if isPNG {
-		format, kind = cfPNG, "PNG"
-	}
-	data, ok := clipboardBytes(format)
-	if !ok {
-		aiLog("snip from %s: could not read it from the clipboard", owner)
-		return
-	}
-	// Snipping Tool can publish the same snip more than once.
-	hash := sha256.Sum256(data)
-	if hash == aiLastHash && time.Since(aiLastHashAt) < 10*time.Second {
-		return
-	}
-	// Without a connected ChatGPT tab the snip is dropped rather than queued, so it can't be sent unexpectedly later.
-	if last := aiLastSeen.Load(); time.Since(time.Unix(0, last)) > 45*time.Second {
-		if last == 0 {
-			aiLog("snip dropped: no ChatGPT tab has connected since the app started (is chatgpt.com open, with the extension on?)")
-		} else {
-			aiLog("snip dropped: the ChatGPT tab was last heard from %s ago", time.Since(time.Unix(0, last)).Round(time.Second))
-		}
-		showToast("Open chatgpt.com in your browser", colorError, 4*time.Second)
-		render()
-		return
-	}
-	if seen, _ := aiExtSeen.Load().(string); seen != aiExtWant && seen != "-" {
-		aiLog("snip dropped: the browser is running extension %s but this app needs %s. Click reload on it in chrome://extensions (Firefox: about:debugging), then refresh the ChatGPT tab", aiExtLabel(seen), aiExtWant)
-		showToast("Reload the browser extension", colorError, 5*time.Second)
-		render()
-		return
-	}
-	aiLastHash, aiLastHashAt = hash, time.Now()
-	id := aiNextID.Add(1)
-	aiCurrent.Store(id)
-	aiLog("snip #%d: %s image of %d KB from %s, asking ChatGPT", id, kind, len(data)>>10, owner)
-	autoActive = false // the previous answer stops moving; the new one starts once it is final
-	showToast("Asking ChatGPT...", colorAccent, 3*time.Second)
-	render()
-	taken := time.Now()
-	go func() {
-		img := data
-		if isDIB {
-			var err error
-			if img, err = dibToPNG(data); err != nil {
-				aiLog("snip #%d: image format not supported: %v", id, err)
-				aiPostError("Screenshot format not supported")
-				return
-			}
-		}
-		if cfg, err := png.DecodeConfig(bytes.NewReader(img)); err == nil {
-			aiLog("snip #%d: %dx%d PNG of %d KB waiting for the ChatGPT tab", id, cfg.Width, cfg.Height, len(img)>>10)
-		} else {
-			aiLog("snip #%d: the PNG could not be read back: %v", id, err)
-		}
-		aiOffer(aiShot{ID: id, PNG: base64.StdEncoding.EncodeToString(img), Prompt: aiPrompt, at: taken})
-	}()
-}
-
-// Only images Snipping Tool (Win+Shift+S) put on the clipboard are sent. Images from any other app, or from one
-// that can't be identified, are ignored, so nothing else copied ever reaches ChatGPT.
-func aiClipboardOwner() (name string, fromSnip bool) {
-	if aiTestMode == "1" && os.Getenv("TELEPROMPTER_ANY_IMAGE") == "1" {
-		return "any app (test mode)", true
-	}
-	owner := call(pGetClipboardOwner)
-	if owner == 0 {
-		return "an unknown app", false
-	}
-	var pid uint32
-	call(pGetWindowThreadProcessId, owner, uintptr(unsafe.Pointer(&pid)))
-	h := call(pOpenProcess, processQueryLimitedInformation, 0, uintptr(pid))
-	if h == 0 {
-		return "process " + strconv.Itoa(int(pid)), false
-	}
-	defer call(pCloseHandle, h)
-	buf := make([]uint16, 1024)
-	n := uint32(len(buf))
-	if call(pQueryFullProcessImageNameW, h, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n))) == 0 {
-		return "process " + strconv.Itoa(int(pid)), false
-	}
-	name = filepath.Base(syscall.UTF16ToString(buf[:n]))
-	lower := strings.ToLower(name)
-	return name, strings.Contains(lower, "snipping") || strings.Contains(lower, "screenclipping") || strings.Contains(lower, "screensketch")
-}
-
-func clipboardBytes(format uintptr) ([]byte, bool) {
-	if !openClipboard() {
-		return nil, false
-	}
-	defer call(pCloseClipboard)
-	h := call(pGetClipboardData, format)
-	if h == 0 {
-		return nil, false
-	}
-	size := call(pGlobalSize, h)
-	p := call(pGlobalLock, h)
-	if p == 0 {
-		return nil, false
-	}
-	defer call(pGlobalUnlock, h)
-	if size < 40 { // smaller than any DIB header or PNG worth sending
-		return nil, false
-	}
-	buf := make([]byte, size)
-	call(pRtlMoveMemory, uintptr(unsafe.Pointer(&buf[0])), p, size)
-	return buf, true
-}
-
-// Packed DIB (BITMAPINFOHEADER or V4/V5 header, 24 or 32 bits per pixel) to PNG.
-func dibToPNG(b []byte) ([]byte, error) {
-	u32 := func(o int) uint32 { return binary.LittleEndian.Uint32(b[o:]) }
-	hdr := int(u32(0))
-	if hdr < 40 || hdr > len(b) {
-		return nil, errors.New("bad DIB header")
-	}
-	w, h := int(int32(u32(4))), int(int32(u32(8)))
-	bpp, comp, colors := int(binary.LittleEndian.Uint16(b[14:])), u32(16), int(u32(32))
-	topDown := h < 0
-	if topDown {
-		h = -h
-	}
-	if w <= 0 || h <= 0 || w > 16384 || h > 16384 || (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3) || colors > 256 {
-		return nil, errors.New("unsupported DIB")
-	}
-	off := hdr + 4*colors
-	if comp == 3 && hdr == 40 {
-		off += 12 // the three colour masks follow a plain BITMAPINFOHEADER
-	}
-	stride := (w*bpp + 31) / 32 * 4
-	if off+stride*h > len(b) {
-		return nil, errors.New("truncated DIB")
-	}
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	px := bpp / 8
-	for y := range h {
-		sy := h - 1 - y
-		if topDown {
-			sy = y
-		}
-		src := b[off+sy*stride:]
-		dst := img.Pix[y*img.Stride:]
-		for x := range w {
-			s, d := src[x*px:], dst[x*4:]
-			d[0], d[1], d[2], d[3] = s[2], s[1], s[0], 255
-		}
-	}
-	var out bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := enc.Encode(&out, img); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
 }
 
 // A "ChatGPT is answering..." or "Humanizing..." note goes once the answer is in the bar.
@@ -705,7 +447,7 @@ func aiShowFallback(why string) {
 		return
 	}
 	aiFallbackID, aiFallbackShown = 0, id
-	aiLog("snip #%d: %s; showing ChatGPT's answer", id, why)
+	aiLog("question #%d: %s; showing ChatGPT's answer", id, why)
 	if !locked {
 		showText(aiFallbackText, false)
 		aiShownID = id
@@ -718,12 +460,12 @@ func aiShowFallback(why string) {
 func aiShowAnswer(a aiReply) {
 	if locked || a.ID != aiCurrent.Load() {
 		if (a.Done || a.Error != "") && locked {
-			aiLog("snip #%d: answer not shown, the bar is locked", a.ID)
+			aiLog("question #%d: answer not shown, the bar is locked", a.ID)
 		}
 		return
 	}
 	if (a.Stage == "humanized" || a.Stage == "humanize") && a.ID == aiFallbackShown {
-		aiLog("snip #%d: Phrasly's reply came after ChatGPT's answer was shown; the bar keeps that", a.ID)
+		aiLog("question #%d: Phrasly's reply came after ChatGPT's answer was shown; the bar keeps that", a.ID)
 		return
 	}
 	switch {
@@ -754,12 +496,23 @@ func aiShowAnswer(a aiReply) {
 	case strings.TrimSpace(a.Text) == "":
 		return
 	case a.Stage == "humanized":
-		call(pKillTimer, hMain, fallbackTimer)
-		aiFallbackID = 0
-		showText(a.Text, false) // a new text, read from the start
+		// Shown as Phrasly writes it; the reading position stays put as it grows and when the final text replaces it.
+		growing := a.ID == aiShownID
+		showText(a.Text, growing)
 		aiShownID = a.ID
-		autoStart()
-		showToast("Humanized", colorAccent, 2*time.Second)
+		if !autoActive {
+			autoStart()
+		}
+		clearStatusToast()
+		if a.Done {
+			call(pKillTimer, hMain, fallbackTimer)
+			aiFallbackID = 0
+			if !growing {
+				showToast("Humanized", colorAccent, 2*time.Second)
+			}
+		} else if a.ID == aiFallbackID {
+			call(pSetTimer, hMain, fallbackTimer, uintptr(aiFallbackWait(a.Text).Milliseconds()), 0) // it is coming: wait on
+		}
 		render()
 		return
 	}

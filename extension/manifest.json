@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Teleprompter for ChatGPT",
-  "version": "1.5.0",
-  "description": "Shows ChatGPT's answers to Win+Shift+S screenshots and typed questions in Teleprompter, humanized by Phrasly.",
+  "version": "1.6.0",
+  "description": "Shows ChatGPT's answers to the questions you type in Teleprompter, humanized by Phrasly.",
   "permissions": [
     "scripting"
   ],
