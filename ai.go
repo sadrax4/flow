@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -347,7 +349,7 @@ func aiBeginTyped() int64 {
 	id := aiNextID.Add(1)
 	aiCurrent.Store(id)
 	aiLog("question #%d typed in ChatGPT", id)
-	autoActive = false // the previous answer stops moving; the new one starts it again
+	autoActive, moreComing = false, false // the previous answer stops moving; the new one starts it again
 	showToast("Asking ChatGPT...", colorAccent, 3*time.Second)
 	render()
 	return id
@@ -449,12 +451,100 @@ func aiShowFallback(why string) {
 	aiFallbackID, aiFallbackShown = 0, id
 	aiLog("question #%d: %s; showing ChatGPT's answer", id, why)
 	if !locked {
-		showText(aiFallbackText, false)
+		if aiShownID == id { // some of Phrasly's version is being read already
+			showText(continueShown(aiFallbackText), true)
+			moreComing = false // no note over the words being read; the log has it
+		} else {
+			showText(aiFallbackText, false)
+			showToast(why, colorWarn, 4*time.Second)
+		}
 		aiShownID = id
-		autoStart()
-		showToast(why, colorWarn, 4*time.Second)
+		if !autoActive {
+			autoStart()
+		}
 		render()
 	}
+}
+
+var wordRE = regexp.MustCompile(`\S+`)
+
+// The part of a text still being written that is whole sentences.
+func wholeSentences(s string) string {
+	end, prevEnd := 0, false
+	for i, r := range s {
+		if r == '\n' || prevEnd && r == ' ' {
+			end = i
+		}
+		prevEnd = strings.ContainsRune(".!?؟…", r)
+	}
+	return strings.TrimSpace(s[:end])
+}
+
+// Whether s is the shown text with more after it.
+func continues(s, shown string) bool {
+	a, b := strings.Fields(s), strings.Fields(shown)
+	return len(a) > len(b) && slices.Equal(a[:len(b)], b)
+}
+
+// The final text for the bar: the shown one up to what is in view, then the final one from the same place on.
+func continueShown(final string) string {
+	return splice(text, final, wordsInUse())
+}
+
+// The first keep words of shown, then the rest of final. Where that starts in final is told by the words around the
+// cut: the last three kept, or else the next three; and if Phrasly changed both, by counting sentences.
+func splice(shown, final string, keep int) string {
+	a, b := wordRE.FindAllStringIndex(shown, -1), wordRE.FindAllStringIndex(final, -1)
+	keep = min(keep, len(a))
+	if keep == 0 {
+		return final
+	}
+	find := func(at int) int { // where shown's three words from at are in final, nearest first; -1 if nowhere
+		if at < 0 || at+3 > len(a) {
+			return -1
+		}
+		for d := range len(a) + len(b) {
+			for _, j := range [2]int{at - d, at + d} {
+				if j < 0 || j+3 > len(b) {
+					continue
+				}
+				k := 0
+				for k < 3 && shown[a[at+k][0]:a[at+k][1]] == final[b[j+k][0]:b[j+k][1]] {
+					k++
+				}
+				if k == 3 {
+					return j
+				}
+			}
+		}
+		return -1
+	}
+	head := shown[:a[keep-1][1]]
+	if j := find(keep - 3); j >= 0 {
+		return head + final[b[j+2][1]:]
+	}
+	if j := find(keep); j >= 0 {
+		return head + "\n" + final[b[j][0]:]
+	}
+	count := func(s string) (n int) {
+		for _, p := range pieces(s) {
+			if p.sentenceStart {
+				n++
+			}
+		}
+		return n
+	}
+	var rest strings.Builder
+	n := 0
+	for _, p := range pieces(final) {
+		if p.sentenceStart {
+			n++
+		}
+		if n > count(head) {
+			rest.WriteString(strings.Replace(p.text, separator, "\n", 1))
+		}
+	}
+	return strings.TrimSpace(head + "\n" + rest.String())
 }
 
 func aiShowAnswer(a aiReply) {
@@ -496,10 +586,23 @@ func aiShowAnswer(a aiReply) {
 	case strings.TrimSpace(a.Text) == "":
 		return
 	case a.Stage == "humanized":
-		// Shown as Phrasly writes it; the reading position stays put as it grows and when the final text replaces it.
+		// While Phrasly writes, whole sentences only, each added after those shown. Phrasly may go back and change
+		// words: what has been read or is in view stays as it is, and the final text takes over after that.
 		growing := a.ID == aiShownID
+		if !a.Done {
+			if a.ID == aiFallbackID { // it is coming: wait on
+				call(pSetTimer, hMain, fallbackTimer, uintptr(aiFallbackWait(a.Text).Milliseconds()), 0)
+			}
+			a.Text = wholeSentences(a.Text)
+			if growing && !continues(a.Text, text) || !growing && len(strings.Fields(a.Text)) < 12 {
+				return
+			}
+		} else if growing {
+			a.Text = continueShown(a.Text)
+		}
 		showText(a.Text, growing)
 		aiShownID = a.ID
+		moreComing = !a.Done
 		if !autoActive {
 			autoStart()
 		}
@@ -510,8 +613,6 @@ func aiShowAnswer(a aiReply) {
 			if !growing {
 				showToast("Humanized", colorAccent, 2*time.Second)
 			}
-		} else if a.ID == aiFallbackID {
-			call(pSetTimer, hMain, fallbackTimer, uintptr(aiFallbackWait(a.Text).Milliseconds()), 0) // it is coming: wait on
 		}
 		render()
 		return

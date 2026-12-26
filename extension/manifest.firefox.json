@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Teleprompter for ChatGPT",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "description": "Shows ChatGPT's answers to the questions you type in Teleprompter, humanized by Phrasly.",
   "browser_specific_settings": {
     "gecko": {

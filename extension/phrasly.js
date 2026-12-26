@@ -441,6 +441,11 @@
       if (!sent) step(`nothing grew on the page, so nothing was shown early (tab ${document.visibilityState}); the page now:\n${describePage()}`);
       const result = await finalText(text, step, sent);
       if (!result) throw new Error('the humanized text could not be read');
+      if (sent) {
+        const [a, b] = [sent, result].map(t => t.split(/\s+/));
+        const n = a.findIndex((w, i) => w !== b[i]);
+        step(`the final text ${n < 0 ? 'continues the live one' : `differs from the live one from word ${n + 1} of ${a.length}`}`);
+      }
       step(`humanized: ${wordCount(result)} words`);
       report({ id, text: result, done: true, stage: 'humanized' });
     } catch (e) {

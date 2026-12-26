@@ -318,6 +318,7 @@ var (
 	speed = defaultSpeed
 
 	autoMode   bool               // F10: the shown text moves on by itself
+	moreComing bool               // the shown text is still being written; more of it will follow
 	autoActive bool               // the shown text is being auto-scrolled (until its end or new text)
 	autoSpeed  = defaultAutoSpeed // font-heights per second
 	autoEdge   float64            // sentence ends up to here (reading order) have had their pause
@@ -794,7 +795,9 @@ func autoStep(now time.Time, dt float64) {
 		return
 	}
 	if target >= maxPos() {
-		autoActive = false // the end of the text is in view
+		if !moreComing { // else it waits for the next sentence and goes on
+			autoActive = false // the end of the text is in view
+		}
 		return
 	}
 	edge := target + view
@@ -841,8 +844,12 @@ func setText(s string) { showText(s, false) }
 
 // keepPos leaves the reading position (and any glide) alone, for text that grows while it is being read.
 func showText(s string, keepPos bool) {
+	if keepPos && normalize(s) == text {
+		return
+	}
 	if !keepPos {
 		stopAnim()
+		moreComing = false
 	}
 	var truncated bool
 	text, truncated = limitText(normalize(s))
@@ -858,6 +865,20 @@ func showText(s string, keepPos bool) {
 		showToast("Too long: first part loaded", colorWarn, 4*time.Second)
 	}
 	call(pSetTimer, hMain, saveTimer, 500, 0)
+}
+
+// How many words of the shown text are read or in view, to the end of the sentence at the bar's far edge.
+func wordsInUse() int {
+	edge := max(pos, target) + float64(bufW-2*inset())
+	n := 0
+	for i := range chunks {
+		c := &chunks[i]
+		if c.sentenceStart && c.start >= edge {
+			break
+		}
+		n += len(strings.Fields(strings.TrimSuffix(syscall.UTF16ToString(c.buf), separator)))
+	}
+	return n
 }
 
 // Shapes the script, showing "Loading..." first when that will take noticeable time.
