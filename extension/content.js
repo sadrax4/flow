@@ -358,7 +358,7 @@
       if (area && attachmentFields(area).length) {
         await waitFor(() => composerArea() && attachedAndUploaded(composerArea()), 2 * 60 * 1000, 'image upload did not finish');
       } else {
-        await settle(attachmentState, 1500, 30000);
+        await settle(attachmentState, 700, 30000);
       }
       step(`upload finished (${attachmentState(true)})`);
       if (shot.note) {
@@ -400,18 +400,19 @@
     const shown = pictures();
     const accepted = () => fresh(userMessages(), questionsBefore).length > 0 || generating() || (shown > 0 && editor() && pictures() < shown);
     const tries = [
-      [`clicking send ${describe(button ?? anySendButton())}`, () => (button ?? anySendButton())?.click()],
+      [`clicking send ${describe(button ?? anySendButton())}`, () => (button ?? anySendButton())?.click(), 3000],
+      ['clicking send again', () => sendButton()?.click(), 5000], // the upload may not have been done yet
       ['pressing Enter', () => editor()?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }))],
       ['submitting the form', () => {
         const form = editor()?.form;
         form?.requestSubmit(form.querySelector(SEND) ?? undefined);
       }],
     ];
-    for (const [what, act] of tries) {
+    for (const [what, act, wait = 8000] of tries) {
       step(what);
       act();
       try {
-        await waitFor(accepted, 8000, '');
+        await waitFor(accepted, wait, '');
         step('sent');
         return;
       } catch {}
@@ -451,8 +452,43 @@
       }
       return null;
     };
+    // ChatGPT puts its answer where answerBody finds it only once it is complete; until then it is whatever text grows
+    // below the "ChatGPT said:" heading.
+    let live = null;
+    let liveSince = 0;
+    let shape = false;
+    const liveText = answer => {
+      const area = composerArea();
+      if (!live) {
+        liveSince = Date.now();
+        live = teleprompterGrowth({
+          skip: 'button, [role="button"], [role="status"], [role="alert"], nav, aside, header, form',
+          counts: n => !area?.contains(n) && !!(answer.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)
+            && !/^H[1-6]$/.test(answer.contains(n) ? answer.tagName : ''),
+        });
+      }
+      const text = live.next();
+      const at = Date.now() - liveSince;
+      if (progress.at(-1)?.[1] !== live.seen.last) progress.push([(at / 1000).toFixed(1), live.seen.last]);
+      if (!shape && at > 700) {
+        shape = true;
+        step(`while ChatGPT writes, below its heading (tab ${document.visibilityState}): ${below(answer, area)}`);
+      }
+      return text;
+    };
+    const progress = []; // the size of the growing text over time, for the log
+    // Elements after the heading as tags, attribute names and word counts only: no text.
+    const below = (answer, area) => [...document.querySelectorAll('main *, [role="main"] *, body > div *')]
+      .filter(el => answer.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING && !area?.contains(el) && visible(el) && !el.closest('nav, aside, button, svg'))
+      .slice(0, 30).map(el => `<${[el.tagName.toLowerCase(), ...[...el.attributes].map(a => a.name).filter(n => n !== 'class' && n !== 'style')].join(' ')}>${(el.innerText?.match(/\S+/g) ?? []).length}`).join(' ') || 'nothing';
     const read = answer => {
-      const text = answerText(answer);
+      const complete = answerText(answer);
+      const text = complete || liveText(answer);
+      if (complete && live && progress) {
+        step(`words on the page before the complete answer: ${progress.slice(0, 30).map(([t, n]) => `${t}s ${n}`).join(', ') || 'none'}`);
+        live = null;
+        progress.length = 0;
+      }
       const body = answerBody(answer);
       if (ctx.note && before === null) {
         const line = toolLine();

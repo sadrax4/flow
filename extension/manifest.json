@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Teleprompter for ChatGPT",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "Shows ChatGPT's answers to your screenshots and typed questions in Teleprompter, humanized by Phrasly.",
   "permissions": [
     "scripting"
@@ -23,7 +23,7 @@
         "https://chat.openai.com/*"
       ],
       "js": [
-        "content.js"
+        "growth.js", "content.js"
       ],
       "run_at": "document_idle"
     },
@@ -33,7 +33,7 @@
         "https://www.phrasly.ai/*"
       ],
       "js": [
-        "phrasly.js"
+        "growth.js", "phrasly.js"
       ],
       "run_at": "document_idle"
     }

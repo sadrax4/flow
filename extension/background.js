@@ -229,7 +229,7 @@ async function humanize(id, text) {
   if (await handed()) return;
   if (!tab.discarded) {
     // The tab was opened before the extension was loaded: start the script there and try once more.
-    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['phrasly.js'] }).catch(() => {});
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['growth.js', 'phrasly.js'] }).catch(() => {});
     if (await handed()) return;
   }
   // Chrome unloaded the tab to save memory, or its page stopped answering: load it again and hand the answer over
@@ -248,7 +248,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   for (const [urls, file] of [[CHATGPT, 'content.js'], [PHRASLY, 'phrasly.js']]) {
     const tabs = await chrome.tabs.query({ url: urls }).catch(() => []);
     for (const tab of tabs) {
-      chrome.scripting.executeScript({ target: { tabId: tab.id }, files: [file] }).catch(() => {});
+      chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['growth.js', file] }).catch(() => {});
     }
   }
 });

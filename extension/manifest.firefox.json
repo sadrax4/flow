@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Teleprompter for ChatGPT",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "Shows ChatGPT's answers to your screenshots and typed questions in Teleprompter, humanized by Phrasly.",
   "browser_specific_settings": {
     "gecko": {
@@ -24,12 +24,12 @@
   "content_scripts": [
     {
       "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
-      "js": ["firefox.js", "content.js"],
+      "js": ["firefox.js", "growth.js", "content.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://phrasly.ai/*", "https://www.phrasly.ai/*"],
-      "js": ["firefox.js", "phrasly.js"],
+      "js": ["firefox.js", "growth.js", "phrasly.js"],
       "run_at": "document_idle"
     }
   ]
