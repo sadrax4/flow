@@ -2,6 +2,6 @@
 
 package main
 
-// TeleprompterShot.exe: only screenshots, each with aiShotNote under it, and ChatGPT's answer goes straight to the bar.
-// Questions typed in ChatGPT and Phrasly's tab are left alone.
-const aiShotOnly = true
+// TeleprompterShot.exe: Phrasly's tab is never used. Each screenshot goes with aiShotNote under it, so ChatGPT runs its
+// own Phrasly tool, and what ChatGPT writes goes straight to the bar.
+const aiDirect = true

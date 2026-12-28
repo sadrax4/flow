@@ -42,7 +42,7 @@ var extensionFiles embed.FS
 const (
 	aiPort = 38457
 
-	aiShotNote = "humanized with phrasly" // sent under each screenshot by TeleprompterShot.exe
+	aiShotNote = "use phrasly-main" // sent under each screenshot by TeleprompterShot.exe
 
 	wmClipboardUpdate              = 0x031D
 	cfDIB                          = 8
@@ -106,7 +106,7 @@ type aiShot struct {
 	ID     int64     `json:"id"`
 	PNG    string    `json:"png"`
 	Note   string    `json:"note,omitempty"`   // text to send under it
-	Direct bool      `json:"direct,omitempty"` // the answer goes to the bar without Phrasly's tab, once it is complete
+	Direct bool      `json:"direct,omitempty"` // the answer goes to the bar without Phrasly's tab
 	at     time.Time // when it was taken; stale ones are dropped
 }
 
@@ -133,8 +133,8 @@ func aiStart() {
 		aiExtWant = manifest.Version
 	}
 	name := "TeleprompterAI"
-	if aiShotOnly {
-		name = "TeleprompterShot (screenshots only)"
+	if aiDirect {
+		name = "TeleprompterShot (ChatGPT only, no Phrasly tab)"
 	}
 	aiLog("%s started; it needs extension %s, loaded from %s (Chrome) or %s (Firefox)", name, aiExtWant,
 		aiShortPath(aiExtensionDir(aiChromeDir)), aiShortPath(aiExtensionDir(aiFirefoxDir)))
@@ -429,7 +429,8 @@ func aiBeginHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
-	if aiShotOnly {
+	if !aiDirect && r.URL.Query().Get("humanizer") == "0" {
+		aiLog("a question typed in ChatGPT was left alone: no Phrasly humanizer tab is open")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -442,7 +443,7 @@ func aiBeginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]int64{"id": id})
+	json.NewEncoder(w).Encode(map[string]any{"id": id, "direct": aiDirect})
 }
 
 // UI thread only.
@@ -487,10 +488,12 @@ func aiAnswerHandler(w http.ResponseWriter, r *http.Request) {
 			aiLog("ChatGPT page at that moment:\n%s", a.Debug)
 		}
 	case a.Stage == "answering":
-		aiLog("question #%d: ChatGPT is answering; the bar waits for Phrasly's version", a.ID)
+		aiLog("question #%d: ChatGPT is answering", a.ID)
 	case a.Stage == "humanize-pending":
 		aiLog("question #%d: ChatGPT answered (%d characters); waiting up to %s for Phrasly's version", a.ID,
 			utf8.RuneCountInString(a.Text), aiFallbackWait(a.Text))
+	case a.Stage == "confirm":
+		aiLog("question #%d: ChatGPT asks for permission to run its tool", a.ID)
 	case a.Stage == "humanizing":
 		aiLog("question #%d: Phrasly is humanizing the answer", a.ID)
 	case a.Stage == "humanized" && !a.Done: // still being written; the extension logs the start of it
@@ -537,7 +540,7 @@ func aiLogHandler(w http.ResponseWriter, r *http.Request) {
 
 // A "ChatGPT is answering..." or "Humanizing..." note goes once the answer is in the bar.
 func clearStatusToast() {
-	if toast == "ChatGPT is answering..." || toast == "Humanizing..." {
+	if toast == "Asking ChatGPT..." || toast == "ChatGPT is answering..." || toast == "Humanizing..." || toast == "Press Allow in ChatGPT" {
 		toastUntil = time.Time{}
 		render()
 	}
@@ -686,6 +689,10 @@ func aiShowAnswer(a aiReply) {
 		showToast("ChatGPT is answering...", colorAccent, 30*time.Second)
 		render()
 		return
+	case a.Stage == "confirm":
+		showToast("Press Allow in ChatGPT", colorWarn, 60*time.Second)
+		render()
+		return
 	case a.Stage == "humanizing":
 		showToast("Humanizing...", colorAccent, 60*time.Second)
 		render()
@@ -797,7 +804,7 @@ func aiOnClipboard() {
 			aiLog("question #%d: the PNG could not be read back: %v", id, err)
 		}
 		shot := aiShot{ID: id, PNG: base64.StdEncoding.EncodeToString(img), at: taken}
-		if aiShotOnly {
+		if aiDirect {
 			shot.Note, shot.Direct = aiShotNote, true
 		}
 		aiOffer(shot)

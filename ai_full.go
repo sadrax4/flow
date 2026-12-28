@@ -2,4 +2,4 @@
 
 package main
 
-const aiShotOnly = false
+const aiDirect = false

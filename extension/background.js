@@ -269,7 +269,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       humanize(msg.id, msg.text);
       return false;
     case 'begin': // a question typed in ChatGPT: the app gives it a number
-      callApp('/begin', { method: 'POST' }).then(reply, () => reply(null));
+      callApp(`/begin?humanizer=${msg.humanizer ? 1 : 0}`, { method: 'POST' }).then(reply, () => reply(null));
       return true;
     case 'humanizer':
       humanizerTab().then(tab => reply({ open: !!tab }));

@@ -1,6 +1,6 @@
 // Runs on chatgpt.com: sends each screenshot from Teleprompter to ChatGPT, on its own or with the app's note under it.
 // The answer to it, or to a question the user types, goes to Phrasly if a humanizer tab is open there, and then to the
-// bar. A "direct" screenshot's answer skips Phrasly's tab.
+// bar. With a "direct" app the answer skips Phrasly's tab.
 // Selectors cover ChatGPT's current composer (data-mobile-composer-*) and the older one (#prompt-textarea).
 // Every step goes to Teleprompter's log (%APPDATA%\Teleprompter\chatgpt-log.txt), without any chat text.
 // Wrapped in a function so a second copy in the same tab doesn't clash with the first one's names.
@@ -374,6 +374,7 @@
         at: Date.now(),
         chat: chatId(),
         direct: !!shot.direct,
+        note: shot.note,
         known: keysOf(answers),
         lastBefore: answers.length ? answerText(answers.at(-1)) : '',
         questionsBefore: keysOf(userMessages()),
@@ -428,11 +429,58 @@
     }
   }
 
+  // ChatGPT asking whether it may run a tool, with its buttons in the chat or in a dialog.
+  const permissionAsked = () => findAll('button').some(b => /^(always allow|allow|allow once|confirm|approve)$/i.test(b.innerText.trim())
+    && visible(b) && !b.closest('nav, aside'));
+
+  // Reads ChatGPT's answer when it runs its Phrasly tool: only what it writes after the tool's line ("Calling
+  // phrasly-main", "Used Phrasly") has come up, not what it says before that.
+  function toolReader(ctx, step) {
+    let before = null; // what was written by the time the tool ran; null until then
+    let beforeBody = null;
+    const toolLine = () => {
+      // From where ChatGPT's reply begins, so the question itself, which names the tool too, isn't taken for it.
+      const reply = freshAnswers(ctx.known, ctx.questionsBefore)[0];
+      if (!reply) return null;
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      walker.currentNode = reply;
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if (!/phrasly/i.test(n.data) || n.data.includes(ctx.note)) continue;
+        const el = n.parentElement;
+        if (el && visible(el) && !el.closest(`nav, aside, form, script, style, [contenteditable="true"], ${BODY}`)) return el;
+      }
+      return null;
+    };
+    const read = answer => {
+      const text = answerText(answer);
+      const body = answerBody(answer);
+      if (ctx.note && before === null) {
+        const line = toolLine();
+        if (line) {
+          before = text;
+          beforeBody = body;
+          step(`ChatGPT runs its Phrasly tool (${describe(line)}), after writing ${text.length} characters that are left out`);
+        }
+      }
+      let out = text;
+      if (before) {
+        if (text.startsWith(before)) out = text.slice(before.length).trim();
+        else if (body === beforeBody && before.startsWith(text)) out = '';
+      }
+      // "Here is the humanized version:" on a line of its own is not part of the answer.
+      return ctx.note ? out.replace(/^[^\n]{1,90}:[ \t]*\n+/, '') : out;
+    };
+    // Before the tool has run, a short text may only announce it; a long one is the answer itself.
+    read.holding = text => !!ctx.note && before === null && (text.match(/\S+/g) ?? []).length < 40;
+    return read;
+  }
+
   async function streamAnswer(id, step, ctx = { known: new Set() }) {
     let text = '', sent = '', changedAt = Date.now(), sentAt = 0, sawBusy = false, described = false;
     const startedAt = Date.now();
     const humanizer = !ctx.direct && await humanizerOpen();
-    if (ctx.direct) step('the bar waits for the whole answer');
+    const read = ctx.direct ? toolReader(ctx, step) : answer => answerText(answer);
+    let asked = false;
     if (humanizer) step('a Phrasly humanizer tab is open: the bar waits for its version');
     const deadline = Date.now() + 5 * 60 * 1000;
     try {
@@ -440,7 +488,13 @@
         await sleep(200);
         if (ctx.alive && !ctx.alive()) throw new Error(STOPPED);
         const answer = ourAnswer(ctx);
-        const now = answer ? answerText(answer) : '';
+        const now = answer ? read(answer) : '';
+        const confirm = ctx.direct && permissionAsked();
+        if (confirm && !asked) {
+          step('ChatGPT asks for permission to run its tool; waiting for the user');
+          report({ id, stage: 'confirm' });
+        }
+        asked = confirm;
         if (!now && !described && Date.now() - startedAt > 20000) {
           described = true;
           step(`the answer has no readable text after 20s; the page now:\n${describePage()}`);
@@ -450,7 +504,7 @@
           changedAt = Date.now();
         }
         if (text && text !== sent && Date.now() - sentAt > 250) {
-          if (!humanizer && !ctx.direct) {
+          if (!humanizer && !(ctx.direct && read.holding(text))) {
             report({ id, text, done: false });
           } else if (!sent) {
             report({ id, stage: 'answering' }); // the bar only says ChatGPT is answering
@@ -458,10 +512,10 @@
           sent = text;
           sentAt = Date.now();
         }
-        const busy = generating();
+        const busy = generating() || confirm;
         sawBusy ||= busy;
         // Without a recognisable stop button a pause in the answer could look like the end, so wait longer then.
-        const finished = !busy && text && Date.now() - changedAt > (sawBusy ? 1200 : 4000);
+        const finished = !busy && text && Date.now() - changedAt > (sawBusy && !(ctx.direct && read.holding(text)) ? 1200 : 4000);
         if (finished || Date.now() > deadline) break;
       }
       const complete = Date.now() <= deadline;
@@ -514,7 +568,7 @@
     const alive = () => token === following;
     const step = stepper(pending.id);
     step(`page changed after sending; following the answer on ${where()}`);
-    const ctx = { known: new Set(pending.known ?? []), questionsBefore: pending.questions ? new Set(pending.questions) : undefined, alive, direct: pending.direct };
+    const ctx = { known: new Set(pending.known ?? []), questionsBefore: pending.questions ? new Set(pending.questions) : undefined, alive, direct: pending.direct, note: pending.note };
     try {
       await waitFor(() => generating(), 15000, '', alive).catch(e => {
         if (e.message === STOPPED) throw e;
@@ -610,13 +664,11 @@
   async function followTyped(ctx) {
     const token = followed = ++following; // an earlier answer still being followed stops here
     try {
-      if (!await humanizerOpen()) {
-        log('a question typed in ChatGPT was left alone: no Phrasly humanizer tab is open');
-        return;
-      }
-      // The app gives it a number; none if the app isn't running or its password isn't entered.
-      const id = (await chrome.runtime.sendMessage({ type: 'begin' }))?.id;
+      // The app gives it a number; none if the app isn't running, its password isn't entered, or it wants Phrasly's
+      // version and no humanizer tab is open.
+      const { id, direct } = (await chrome.runtime.sendMessage({ type: 'begin', humanizer: await humanizerOpen() })) ?? {};
       if (!id) return;
+      ctx.direct = direct;
       const step = stepper(id);
       step(`typed in ChatGPT ${where()}`);
       notePending(id, ctx);
@@ -684,7 +736,7 @@
 
   const notePending = (id, ctx) => {
     const ids = set => [...set].filter(k => typeof k === 'string');
-    sessionStorage.setItem(PENDING, JSON.stringify({ id, at: Date.now(), known: ids(ctx.known), questions: ids(ctx.questionsBefore), direct: ctx.direct }));
+    sessionStorage.setItem(PENDING, JSON.stringify({ id, at: Date.now(), known: ids(ctx.known), questions: ids(ctx.questionsBefore), direct: ctx.direct, note: ctx.note }));
   };
 
   function watchUser() {
