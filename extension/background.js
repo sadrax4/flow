@@ -115,11 +115,15 @@ chrome.runtime.onConnect.addListener(port => {
   if (port.name !== 'wait' || !port.sender?.tab) return;
   const stop = new AbortController();
   busy.delete(port.sender.tab.id);
-  waiting.add(port);
-  port.onDisconnect.addListener(() => {
+  // The page this tab showed before may be kept in memory, frozen, with its port open: a screenshot would be lost there.
+  for (const old of waiting) if (old.sender.tab.id === port.sender.tab.id) old.leave();
+  port.leave = () => {
     waiting.delete(port);
     stop.abort();
-  });
+    port.disconnect();
+  };
+  waiting.add(port);
+  port.onDisconnect.addListener(port.leave);
   if (spare) {
     const { shot, at } = spare;
     spare = null;

@@ -785,6 +785,10 @@
     }
   }
 
+  // The browser may keep this page in memory when the tab goes to another one; it asks again if it comes back.
+  let leaveWait = () => {};
+  window.addEventListener('pagehide', () => leaveWait());
+
   // Asks the extension's worker for the next screenshot; with several ChatGPT tabs it picks one of them.
   function nextShot() {
     return new Promise(resolve => {
@@ -800,6 +804,10 @@
         resolve(msg);
       });
       port.onDisconnect.addListener(() => resolve({ error: 'extension worker restarted' }));
+      leaveWait = () => {
+        port.disconnect();
+        resolve({ error: 'page left' });
+      };
     });
   }
 
