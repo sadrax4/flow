@@ -70,6 +70,8 @@ var (
 
 	aiToken    string
 	aiLastSeen atomic.Int64 // unix nanos of the extension's last request
+	aiExtAlive atomic.Int64 // unix nanos of its last word that it is on without a ChatGPT tab
+	aiExtState atomic.Value // that word, so that only a change is logged
 	aiExtWant  string       // extension version embedded in this exe
 	aiExtSeen  atomic.Value // version the connected extension reports ("" before 1.1.0, "-" until it first asks); differs until Chrome reloads it
 	aiNextID   atomic.Int64
@@ -311,6 +313,7 @@ func aiServe() {
 	mux.HandleFunc("/answer", aiAnswerHandler)
 	mux.HandleFunc("/log", aiLogHandler)
 	mux.HandleFunc("/ping", aiPingHandler)
+	mux.HandleFunc("/state", aiStateHandler)
 	addr := "127.0.0.1:" + strconv.Itoa(aiPort)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -326,7 +329,7 @@ func aiServe() {
 	}
 }
 
-func aiAuthorized(w http.ResponseWriter, r *http.Request) bool {
+func aiHasKey(w http.ResponseWriter, r *http.Request) bool {
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-TP-Token")), []byte(aiToken)) != 1 {
 		now := time.Now().UnixNano()
 		if last := aiRefusedLogAt.Load(); now-last > int64(time.Minute) && aiRefusedLogAt.CompareAndSwap(last, now) {
@@ -334,6 +337,14 @@ func aiAuthorized(w http.ResponseWriter, r *http.Request) bool {
 				r.Method, r.URL.Path, r.Header.Get("Origin"))
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// For requests that a ChatGPT tab is behind.
+func aiAuthorized(w http.ResponseWriter, r *http.Request) bool {
+	if !aiHasKey(w, r) {
 		return false
 	}
 	if prev := aiLastSeen.Swap(time.Now().UnixNano()); time.Since(time.Unix(0, prev)) > 45*time.Second {
@@ -360,9 +371,10 @@ func aiOffer(s aiShot) {
 // itself, picking up the copy aiStart wrote. Asked once per version, so an extension loaded from some other folder
 // can't loop.
 func aiCheckIn(w http.ResponseWriter, r *http.Request) bool {
-	if !aiAuthorized(w, r) {
-		return false
-	}
+	return aiAuthorized(w, r) && aiRightVersion(w, r)
+}
+
+func aiRightVersion(w http.ResponseWriter, r *http.Request) bool {
 	ver := r.Header.Get("X-TP-Ext")
 	if aiExtSeen.Swap(ver) != ver {
 		aiLog("the browser is running extension %s; this app needs %s", aiExtLabel(ver), aiExtWant)
@@ -382,6 +394,27 @@ func aiPingHandler(w http.ResponseWriter, r *http.Request) {
 	if aiCheckIn(w, r) {
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// The extension is on but no ChatGPT tab is connected: it says how many are open, and how many of them aren't loaded.
+func aiStateHandler(w http.ResponseWriter, r *http.Request) {
+	if !aiHasKey(w, r) || !aiRightVersion(w, r) {
+		return
+	}
+	var m struct {
+		Tabs   int `json:"tabs"`
+		Asleep int `json:"asleep"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&m); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	state := fmt.Sprintf("the extension is on, but no ChatGPT tab is connected: %d open, %d of them not loaded yet", m.Tabs, m.Asleep)
+	if aiExtState.Swap(state) != state {
+		aiLog("%s", state)
+	}
+	aiExtAlive.Store(time.Now().UnixNano())
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // Long poll: answers with the next screenshot, or 204 after 20s (under the extension worker's 30s fetch limit).
@@ -770,7 +803,12 @@ func aiOnClipboard() {
 		} else {
 			aiLog("screenshot dropped: the ChatGPT tab was last heard from %s ago", time.Since(time.Unix(0, last)).Round(time.Second))
 		}
-		showToast("Open chatgpt.com in your browser", colorError, 4*time.Second)
+		if time.Since(time.Unix(0, aiExtAlive.Load())) < 20*time.Second {
+			showToast("Open chatgpt.com in your browser", colorError, 4*time.Second)
+		} else {
+			aiLog("the extension itself hasn't been heard from either: it isn't loaded in the browser, or the browser is closed")
+			showToast("Extension is not loaded", colorError, 5*time.Second)
+		}
 		render()
 		return
 	}

@@ -134,6 +134,22 @@ chrome.runtime.onConnect.addListener(port => {
 
 chrome.tabs.onRemoved.addListener(tabId => busy.delete(tabId));
 
+// After a restart the browser brings a ChatGPT tab back without loading it until it is clicked, and it unloads tabs when
+// memory is short. While no ChatGPT tab is connected, load one, and tell the app what is missing: the extension or a tab.
+let woken = {};
+async function watchTabs() {
+  if (waiting.size || busy.size) return;
+  const tabs = await chrome.tabs.query({ url: CHATGPT }).catch(() => []);
+  const asleep = tabs.filter(t => t.discarded).sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
+  if (asleep.length && asleep.length === tabs.length && !(woken.id === asleep[0].id && Date.now() - woken.at < 60000)) {
+    woken = { id: asleep[0].id, at: Date.now() };
+    chrome.tabs.reload(asleep[0].id).catch(() => {});
+  }
+  callApp('/state', { method: 'POST', body: JSON.stringify({ tabs: tabs.length, asleep: asleep.length }) }).catch(() => {});
+}
+setTimeout(watchTabs, 1500);
+setInterval(watchTabs, 5000);
+
 // With a Phrasly AI Humanizer tab open, a finished answer goes there to be humanized; the bar then shows that version.
 // Without one, the bar keeps ChatGPT's answer.
 const PHRASLY = ['https://phrasly.ai/*', 'https://www.phrasly.ai/*'];
